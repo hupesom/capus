@@ -88,4 +88,6 @@ public interface GoodsMapper {
      */
     @Update("update goods set status=2 where id=#{id} and status=1")
     int markSold(@Param("id") Long id);
+    @Select("select  * from goods where id = #{id}")
+    Goods find(Long id);
 }
