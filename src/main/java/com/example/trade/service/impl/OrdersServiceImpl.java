@@ -7,12 +7,17 @@ import com.example.trade.except.BusinessException;
 import com.example.trade.mapper.GoodsMapper;
 import com.example.trade.mapper.OrdersMapper;
 import com.example.trade.service.OrdersService;
+import com.example.trade.utils.RedisKeys;
 import com.example.trade.utils.ThreadLocalUtil;
 import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -24,33 +29,44 @@ import java.util.UUID;
  * @create 2026-10-26 14:08
  */
 @Service
+@Slf4j
 public class OrdersServiceImpl implements OrdersService {
 
     @Autowired
+    private StringRedisTemplate stringRedisTemplate;
+    @Autowired
     private GoodsMapper goodsMapper;
-
     @Autowired
     private OrdersMapper ordersMapper;
 
     /**
-     * 下单。
-     *
-     * 这个方法做三件事，所以必须是 @Transactional：
-     *   1. 插入订单记录
-     *   2. 把商品状态改成"已售出"
-     * 任一步失败两步一起回滚，否则会出现"商品被标记卖掉但订单不存在"。
-     *
-     * 防价格篡改：orders.setPrice(goods.getPrice()) —— 价格从商品表取，
-     * 客户端传什么价格都不认。否则用户可以把价格改成 0.01 买走别人的东西。
-     *
-     * 防一物二卖：markSold 的 SQL 带 and status=1 乐观锁，
-     * 返回 0 说明已经被别人抢先买走了 → 抛异常 → 事务回滚。
+     * 缓存必须在事务提交后删。提交前删的话，并发读可能把旧数据回填进缓存，
+     * 提交后 DB 已是「已售出」而缓存还显示「在售」，一直脏到 TTL 过期。
      */
+    private void evictDetailAfterCommit(Long goodsId) {
+        Runnable task = () -> {
+            try {
+                stringRedisTemplate.delete(RedisKeys.GOODS_DETAIL + goodsId);
+            } catch (Exception e) {
+                log.error("删除商品详情缓存失败, id={}", goodsId, e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    task.run();
+                }
+            });
+        } else {
+            task.run();
+        }
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void add(Orders orders) {
         Integer buyerId = ThreadLocalUtil.getUserId();
-
         if (orders.getGoodsId() == null) {
             throw new BusinessException("请选择要购买的商品");
         }
@@ -66,25 +82,20 @@ public class OrdersServiceImpl implements OrdersService {
             throw new BusinessException("不能购买自己发布的商品");
         }
 
-        // 关键：价格以服务端查到的为准，忽略客户端传的 price
+        // 价格、买卖双方、订单号全部由服务端决定
         orders.setPrice(goods.getPrice());
         orders.setSellerId(goods.getSellerId());
         orders.setBuyerId(buyerId);
         orders.setOrderNo(generateOrderNo());
-
         ordersMapper.add(orders);
 
-        // 乐观锁：status=1 才改得动。返回 0 = 已被别人买走
-        int rows = goodsMapper.markSold(goods.getId());
-        if (rows == 0) {
+        // 乐观锁：status=1 才改得动，0 行说明被抢先买走 → 抛异常 → 事务回滚
+        if (goodsMapper.markSold(goods.getId()) == 0) {
             throw new BusinessException("手慢了，该商品已被其他买家买走");
         }
+        evictDetailAfterCommit(goods.getId());
     }
 
-    /**
-     * 订单号：时间戳 + 随机串。
-     * 原来写死成 "123"，orders 表有唯一索引 uk_order_no，第二单直接撞唯一键报错。
-     */
     private String generateOrderNo() {
         String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
         String random = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
@@ -93,32 +104,49 @@ public class OrdersServiceImpl implements OrdersService {
 
     @Override
     public PageBean<Orders> mine(String role, Integer pageNum, Integer pageSize) {
-        Integer userId = ThreadLocalUtil.getUserId();
+        int p = (pageNum == null || pageNum < 1) ? 1 : pageNum;
+        int s = (pageSize == null || pageSize < 1) ? 10 : Math.min(pageSize, 50);
+        PageHelper.startPage(p, s);
+        List<Orders> list = ordersMapper.mine(role, ThreadLocalUtil.getUserId());
+
         PageBean<Orders> pageBean = new PageBean<>();
-        PageHelper.startPage(pageNum, pageSize);
-
-        List<Orders> list = ordersMapper.mine(role, userId);
-
         PageInfo<Orders> pageInfo = new PageInfo<>(list);
         pageBean.setItems(pageInfo.getList());
         pageBean.setTotal((int) pageInfo.getTotal());
         return pageBean;
     }
 
-    /**
-     * 确认收货 / 取消订单。
-     * 修：原来把取当前用户的代码注释掉了，谁都能改别人的订单。
-     * 现在 SQL 里带 (buyer_id=当前用户 or seller_id=当前用户) 归属判断。
-     */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void confirm(Integer status, Long id) {
         if (status == null || (status != 2 && status != 3)) {
             throw new BusinessException("订单状态只能是 2(确认收货) 或 3(取消)");
         }
         Integer userId = ThreadLocalUtil.getUserId();
+        Orders order = ordersMapper.detail(id);
+        if (order == null) {
+            throw new BusinessException("订单不存在");
+        }
+        boolean buyer = order.getBuyerId() != null && order.getBuyerId().equals(userId);
+        boolean seller = order.getSellerId() != null && order.getSellerId().equals(userId);
+        if (!buyer && !seller) {
+            throw new BusinessException("无权操作该订单");
+        }
+        if (order.getStatus() == null || order.getStatus() != 1) {
+            throw new BusinessException("订单已完成或已取消，不能重复操作");
+        }
+        if (status == 2 && !buyer) {
+            throw new BusinessException("只有买家可以确认收货");
+        }
+
         int rows = ordersMapper.confirm(status, id, userId);
         if (rows == 0) {
             throw new BusinessException("订单不存在或无权操作");
+        }
+        if (status == 3) {
+            // 取消后商品回到在售，否则 status 永远卡在 2，这件商品再也卖不掉
+            goodsMapper.restoreOnSale(order.getGoodsId());
+            evictDetailAfterCommit(order.getGoodsId());
         }
     }
 }

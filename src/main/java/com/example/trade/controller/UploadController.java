@@ -9,20 +9,16 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
-
-/**
- * @author maofan
- * @create 2026-10-26 15:07
- */
-//不会写，但是能看懂，文件上传三个文件都是找deepseek问的
+/** 图片上传：具体校验（大小、后缀白名单）在 OssService 里做 */
 @RestController
 @RequestMapping("upload")
 public class UploadController {
+
     @Autowired
     private OssService ossService;
+
     @PostMapping
-    public Result<String> upload(@RequestParam("file")MultipartFile file){
-        String url = ossService.uploadFile(file);
-        return Result.success(url);
+    public Result<String> upload(@RequestParam("file") MultipartFile file) {
+        return Result.success(ossService.uploadFile(file));
     }
 }

@@ -32,10 +32,8 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  */
 @Configuration
 public class WebConfig implements WebMvcConfigurer {
-
     @Autowired
     private LoginInterceptor loginInterceptor;
-
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         // 拦截全部请求，具体的免登录判断交给 LoginInterceptor 内部按"方法+路径"决定

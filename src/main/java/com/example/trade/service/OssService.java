@@ -3,6 +3,7 @@ package com.example.trade.service;
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.model.ObjectMetadata;
 import com.example.trade.except.BusinessException;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
@@ -11,21 +12,23 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * 阿里云 OSS 文件上传。
+ * 阿里云 OSS 图片上传。
  *
- * @author maofan
- * @create 2026-10-26 15:24
+ * @Lazy 注入 OSS 客户端：没配 AccessKey 时其他接口照样可用，只有上传时才报错。
  */
 @Service
+@Slf4j
 public class OssService {
 
-    /**
-     * 用 @Lazy 注入：没配 AccessKey 时，整个应用照样能启动、
-     * 其他接口照样能用，只有调用上传接口时才报错。
-     */
+    private static final long MAX_FILE_SIZE = 5L * 1024 * 1024;
+    /** 后缀白名单：不限制的话可以往公网 bucket 传 .html/.svg，形成存储型 XSS */
+    private static final Set<String> ALLOWED_EXT =
+            Set.of(".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp");
+
     @Autowired
     @Lazy
     private OSS ossClient;
@@ -39,20 +42,13 @@ public class OssService {
     @Value("${aliyun.oss.accessKeyId:}")
     private String accessKeyId;
 
-    /**
-     * 上传文件，返回公网访问地址。
-     *
-     * 三个关键点：
-     * 1. 文件名用 UUID 重新生成 —— 用原名会互相覆盖，中文名在 URL 里还会乱码
-     * 2. 必须设 Content-Type —— 不设的话浏览器会当成未知二进制，下载而不是显示图片
-     * 3. 返回 URL 时要去掉 endpoint 里的 https:// 前缀，否则拼成
-     *    "https://testossmf.https://oss-cn-beijing.aliyuncs.com/xxx" —— 打不开
-     */
     public String uploadFile(MultipartFile file) {
         if (file == null || file.isEmpty()) {
             throw new BusinessException("上传文件不能为空");
         }
-        // 没配密钥时给一句人话，而不是抛阿里云 SDK 的 InvalidCredentialsException
+        if (file.getSize() > MAX_FILE_SIZE) {
+            throw new BusinessException("图片大小不能超过 5MB");
+        }
         if (accessKeyId == null || accessKeyId.isBlank()) {
             throw new BusinessException("文件上传未配置 OSS 密钥，请设置环境变量 ALIYUN_OSS_ID 和 ALIYUN_OSS_SECRET");
         }
@@ -62,24 +58,28 @@ public class OssService {
         if (originalFilename != null && originalFilename.lastIndexOf(".") > -1) {
             ext = originalFilename.substring(originalFilename.lastIndexOf("."));
         }
-        String objectName = UUID.randomUUID().toString() + ext;
+        String lowerExt = ext.toLowerCase(Locale.ROOT);
+        if (!ALLOWED_EXT.contains(lowerExt)) {
+            throw new BusinessException("只允许上传 jpg / jpeg / png / gif / webp / bmp 图片");
+        }
 
+        // UUID 重命名：避免同名覆盖，中文名在 URL 里也不会乱码
+        String objectName = UUID.randomUUID() + lowerExt;
         try (InputStream inputStream = file.getInputStream()) {
             ObjectMetadata objectMetadata = new ObjectMetadata();
             objectMetadata.setContentLength(file.getSize());
-            objectMetadata.setContentType(getContentType(ext));
-
+            objectMetadata.setContentType(getContentType(lowerExt));
             ossClient.putObject(bucketName, objectName, inputStream, objectMetadata);
             return buildUrl(objectName);
         } catch (Exception e) {
-            throw new BusinessException("文件上传失败：" + e.getMessage());
+            // SDK 异常里可能带 endpoint / bucket / 密钥信息，不回显给前端
+            log.error("OSS 上传失败", e);
+            throw new BusinessException("文件上传失败，请稍后重试");
         }
     }
 
-    /** 根据后缀判断 MIME 类型，决定浏览器怎么渲染 */
     private String getContentType(String ext) {
-        String lower = ext.toLowerCase(Locale.ROOT);
-        switch (lower) {
+        switch (ext) {
             case ".jpg":
             case ".jpeg":
                 return "image/jpeg";
@@ -96,7 +96,7 @@ public class OssService {
         }
     }
 
-    /** 拼公网 URL：https://{bucket}.{host}/{objectName} */
+    /** https://{bucket}.{host}/{objectName} */
     private String buildUrl(String objectName) {
         String host = endpoint;
         if (host.startsWith("https://")) {

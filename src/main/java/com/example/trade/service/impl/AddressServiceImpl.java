@@ -9,9 +9,9 @@ import com.example.trade.utils.ThreadLocalUtil;
 import com.github.pagehelper.PageInfo;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.Map;
 
 /**
  * @author maofan
@@ -19,24 +19,24 @@ import java.util.Map;
  */
 @Service
 public class AddressServiceImpl implements AddressService {
+
     @Autowired
     private AddressMapper addressMapper;
 
     @Override
     public void add(Address address) {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer id = (Integer) map.get("id");
-        address.setUserId(id);
+        address.setUserId(ThreadLocalUtil.getUserId());
+        // is_default 是 NOT NULL 列，客户端不传时补 0，避免显式插 null 报 1048
+        if (address.getIsDefault() == null) {
+            address.setIsDefault(0);
+        }
         addressMapper.add(address);
     }
 
     @Override
     public PageBean<Address> list() {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer id = (Integer) map.get("id");
+        List<Address> list = addressMapper.list(ThreadLocalUtil.getUserId());
         PageBean<Address> pageBean = new PageBean<>();
-        List<Address> list = addressMapper.list(id);
-
         PageInfo<Address> pageInfo = new PageInfo<>(list);
         pageBean.setTotal((int) pageInfo.getTotal());
         pageBean.setItems(pageInfo.getList());
@@ -45,35 +45,37 @@ public class AddressServiceImpl implements AddressService {
 
     @Override
     public Address detail(Long id) {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer userId = (Integer) map.get("id");
-      Address a =  addressMapper.getById(id);
-      if (a==null){
-          throw new BusinessException("地址不存在");
-      }
-        return addressMapper.detail(id,userId);
+        // 直接带 user_id 查，不再先 getById 探存在性（那会泄露别人的地址是否存在）
+        Address address = addressMapper.detail(id, ThreadLocalUtil.getUserId());
+        if (address == null) {
+            throw new BusinessException("地址不存在或无权查看");
+        }
+        return address;
     }
 
     @Override
     public void update(Address address) {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer userId = (Integer) map.get("id");
-        address.setUserId(userId);
-       addressMapper.update(address);
+        address.setUserId(ThreadLocalUtil.getUserId());
+        if (addressMapper.update(address) == 0) {
+            throw new BusinessException("地址不存在或无权修改");
+        }
     }
 
     @Override
     public void delete(Long id) {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer userId = (Integer) map.get("id");
-        addressMapper.delete(id,userId);
+        if (addressMapper.delete(id, ThreadLocalUtil.getUserId()) == 0) {
+            throw new BusinessException("地址不存在或无权删除");
+        }
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void default1(Long id) {
-        Map<String,Object> map = ThreadLocalUtil.get();
-        Integer userId = (Integer) map.get("id");
+        Integer userId = ThreadLocalUtil.getUserId();
         addressMapper.clearDefault(userId);
-        addressMapper.setDefault(id,userId);
+        // 两步必须同事务：只清空不设置会留下「零个默认地址」
+        if (addressMapper.setDefault(id, userId) == 0) {
+            throw new BusinessException("地址不存在或无权操作");
+        }
     }
 }

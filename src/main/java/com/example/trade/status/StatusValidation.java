@@ -4,14 +4,11 @@ import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 
 /**
- * 自定义校验器：校验 status 字段的取值范围。
+ * status 取值校验器。
  *
- * 修：原来泛型写的是 <Status, String>，但 Goods.status / Orders.status 是 Integer。
- * 校验器泛型必须和字段类型一致，否则 Hibernate Validator 运行时抛
- * UnexpectedTypeException："No validator could be found for constraint"。
- *
- * @author maofan
- * @create 2026-10-26 10:35
+ * null 视为合法：这个注解只约束「传了值时的取值范围」，是否必填交给 @NotNull。
+ * 否则发布商品 / 下单时客户端不传 status 会被误判成非法值，
+ * 而 status 本来就由服务端赋值（商品 add 固定 1、订单 add 固定 1）。
  */
 public class StatusValidation implements ConstraintValidator<Status, Integer> {
 
@@ -25,7 +22,7 @@ public class StatusValidation implements ConstraintValidator<Status, Integer> {
     @Override
     public boolean isValid(Integer s, ConstraintValidatorContext constraintValidatorContext) {
         if (s == null) {
-            return false;
+            return true;
         }
         for (int value : values) {
             if (value == s) {

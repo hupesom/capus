@@ -2,6 +2,7 @@ package com.example.trade.controller;
 
 import com.example.trade.entity.Result;
 import com.example.trade.entity.User;
+import com.example.trade.entity.UserProfileDTO;
 import com.example.trade.entity.UserUpdateDTO;
 import com.example.trade.except.BusinessException;
 import com.example.trade.service.UserService;
@@ -11,8 +12,8 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.util.DigestUtils;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
@@ -30,21 +31,17 @@ import java.util.concurrent.TimeUnit;
 @RequestMapping("user")
 public class UserController {
 
+    private static final String BEARER_PREFIX = "Bearer ";
+
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
 
     @Autowired
     private UserService userService;
 
-    /**
-     * 注册。
-     * @NotBlank + @Size 都要有：@Size 对 null 是放行的，只有 @NotBlank 才能挡住空值。
-     *
-     * ⚠️ 错误处理统一用 throw new BusinessException(...)，
-     *    不用 return Result.error(...)。
-     *    原因：Result.error 走的是 HTTP 200，BusinessException 走 HTTP 400，
-     *    两种混着用前端没法统一判断。全部交给 GlobalExceptionHandler 处理。
-     */
+    @Autowired
+    private JWTUtil jwtUtil;
+
     @PostMapping("register")
     public Result register(@NotBlank(message = "用户名不能为空") @Size(min = 5, max = 16, message = "用户名长度需在 5~16 之间") String username,
                            @NotBlank(message = "密码不能为空") @Size(min = 5, max = 16, message = "密码长度需在 5~16 之间") String password) {
@@ -52,21 +49,20 @@ public class UserController {
         if (byUsername != null) {
             throw new BusinessException("用户已存在");
         }
-        userService.register(username, password);
+        try {
+            userService.register(username, password);
+        } catch (DuplicateKeyException e) {
+            // 先查后插之间有并发窗口，撞唯一键时给出和业务异常一致的提示
+            throw new BusinessException("用户已存在");
+        }
         return Result.success();
     }
 
-    /**
-     * 登录：成功后签发 token 并存进 Redis（1 小时有效）。
-     * Redis 里的 token 是"黑名单"机制：改密码时删掉它，用户就立刻掉线。
-     */
     @PostMapping("login")
     public Result login(@NotBlank(message = "用户名不能为空") @Size(min = 5, max = 16, message = "用户名长度需在 5~16 之间") String username,
                         @NotBlank(message = "密码不能为空") @Size(min = 5, max = 16, message = "密码长度需在 5~16 之间") String password) {
         User byUsername = userService.findByUsername(username);
         if (byUsername == null) {
-            // 不提示"用户不存在"还是"密码错误" —— 一样都是"用户名或密码错误"，
-            // 避免有人拿接口枚举出哪些用户名注册过
             throw new BusinessException("用户名或密码错误");
         }
         String s = DigestUtils.md5DigestAsHex(password.getBytes());
@@ -76,53 +72,43 @@ public class UserController {
         Map<String, Object> map = new HashMap<>();
         map.put("id", byUsername.getId());
         map.put("username", byUsername.getUsername());
-        String token = JWTUtil.genToken(map);
-        ValueOperations<String, String> operations = stringRedisTemplate.opsForValue();
-        operations.set(token, token, 1, TimeUnit.HOURS);
+        String token = jwtUtil.genToken(map);
+        stringRedisTemplate.opsForValue().set(token, token, 1, TimeUnit.HOURS);
         return Result.success(token);
     }
 
     @GetMapping("userInfo")
     public Result<User> userInfo() {
-        User user = userService.userInfo();
-        return Result.success(user);
+        return Result.success(userService.userInfo());
     }
 
-    /**
-     * 修改资料。
-     * 加了 @Valid，User 实体上的 @NotBlank / @Size / @Email 才会真正执行。
-     */
+    /** 用专用 DTO：不再被迫传 username，也挡住 id / password 等字段 */
     @PutMapping("update")
-    public Result update(@Valid @RequestBody User user) {
+    public Result update(@Valid @RequestBody UserProfileDTO dto) {
+        User user = new User();
+        user.setNickname(dto.getNickname());
+        user.setEmail(dto.getEmail());
         userService.update(user);
         return Result.success();
     }
 
-    /**
-     * 修改头像。
-     *
-     * 修：原来路径叫 "updateA"（updateAvatar 的缩写），看不出是干什么的，
-     * 而且我实测时用 /user/updateAvatar 调用会 404。
-     * 现在改成 updateAvatar，旧的 updateA 路径保留（不破坏已有调用）。
-     *
-     * @PatchMapping 可以写多个路径：@PatchMapping({"updateAvatar", "updateA"})
-     */
     @PatchMapping({"updateAvatar", "updateA"})
     public Result updateA(@Valid @RequestBody UserUpdateDTO userUpdateDTO) {
         userService.updateA(userUpdateDTO.getAvatarUrl());
         return Result.success();
     }
 
-    /**
-     * 修改密码：改成功后删掉 Redis 里的 token，强制重新登录。
-     */
     @PatchMapping("updatePwd")
-    public Result updatePwd(@RequestBody Map<String, String> map, @RequestHeader("Authorization") String token) {
+    public Result updatePwd(@RequestBody Map<String, String> map,
+                            @RequestHeader("Authorization") String token) {
         String oldPwd = map.get("old_pwd");
         String newPwd = map.get("new_pwd");
         String rePwd = map.get("re_pwd");
         if (oldPwd == null || newPwd == null || rePwd == null) {
             throw new BusinessException("输入参数不完整");
+        }
+        if (newPwd.length() < 5 || newPwd.length() > 16) {
+            throw new BusinessException("密码长度需在 5~16 之间");
         }
         if (!newPwd.equals(rePwd)) {
             throw new BusinessException("两次密码输入不一致");
@@ -136,10 +122,13 @@ public class UserController {
         if (!s.equals(byUsername.getPassword())) {
             throw new BusinessException("原密码错误");
         }
-        String lastPwd = DigestUtils.md5DigestAsHex(rePwd.getBytes());
-        userService.updatePwd(username, lastPwd);
-        // 强制下线：删掉 token，之后用旧 token 请求会 401
-        stringRedisTemplate.delete(token);
+        userService.updatePwd(username, DigestUtils.md5DigestAsHex(rePwd.getBytes()));
+
+        // Redis 里存的是去掉 Bearer 前缀的裸 token，删之前必须同样处理，
+        // 否则前端按标准带 "Bearer xxx" 时删错 key，旧 token 还能用满 1 小时。
+        String redisKey = token.startsWith(BEARER_PREFIX)
+                ? token.substring(BEARER_PREFIX.length()) : token;
+        stringRedisTemplate.delete(redisKey);
         return Result.success();
     }
 }

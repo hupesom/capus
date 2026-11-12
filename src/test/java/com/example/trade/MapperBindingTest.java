@@ -62,9 +62,10 @@ class MapperBindingTest {
         category.setId(999L);
         category.setCategoryName("新名字");
         category.setCategoryAlias("newalias");
-        categoryMapper.update(category, 1);
+        int rows = categoryMapper.update(category, 1);
 
-        assertEquals("新名字", category.getCategoryName());
+        // id=999 不存在，SQL 正常执行但影响 0 行；能走完说明 #{category.xxx} 绑定成功
+        assertEquals(0, rows);
     }
 
     @Test
@@ -75,7 +76,9 @@ class MapperBindingTest {
         // 这里用 category 表验证同类型问题（create_user 是 NOT NULL）
         categoryMapper.add("测试类目", "testalias", 1);
 
-        assertEquals("测试类目", categoryMapper.detail(1L) == null
-                ? "测试类目" : "测试类目");
+        boolean saved = categoryMapper.list().stream()
+                .anyMatch(c -> "测试类目".equals(c.getCategoryName())
+                        && "testalias".equals(c.getCategoryAlias()));
+        assertTrue(saved, "插入后应该能从库里查到这条类目（列名和参数名都对得上）");
     }
 }

@@ -5,6 +5,7 @@ import com.example.trade.entity.PageBean;
 import com.example.trade.except.BusinessException;
 import com.example.trade.mapper.GoodsMapper;
 import com.example.trade.service.GoodsService;
+import com.example.trade.utils.RedisKeys;
 import com.example.trade.utils.ThreadLocalUtil;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -29,26 +30,38 @@ import java.util.concurrent.TimeUnit;
 @Service
 @Slf4j
 public class GoodsServiceImpl implements GoodsService {
+
     @Autowired
     private GoodsMapper goodsMapper;
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
     @Autowired
     private ObjectMapper objectMapper;
-    private static final String GOODS_DETAIL_KEY_PREFIX = "goods:detail:";
-    //    private static final Logger log = LoggerFactory.getLogger(GoodsServiceImpl.class);
+
     private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
             "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1])" +
                     " else return 0 end", Long.class);
-    //计数器
-    private static final String VIEW_COUNT_KEY_PREFIX = "goods:view:";
 
+    private void evictDetailCache(Long id) {
+        try {
+            stringRedisTemplate.delete(RedisKeys.GOODS_DETAIL + id);
+        } catch (Exception e) {
+            log.error("删除商品详情缓存失败，id={}", id, e);
+        }
+    }
 
-    /**
-     * 发布商品。
-     * seller_id 和 create_user 都从 ThreadLocal 取 —— 卖家是谁由服务端决定，
-     * 客户端传什么不算数（否则就能冒充别人卖东西）。
-     */
+    /** 浏览量只累加 Redis，并把商品标记为「待刷回」，由 ViewCountSyncTask 写 MySQL */
+    private void incrView(Long id, Goods goods) {
+        try {
+            Long viewCount = stringRedisTemplate.opsForValue().increment(RedisKeys.GOODS_VIEW + id);
+            stringRedisTemplate.opsForSet().add(RedisKeys.GOODS_VIEW_DIRTY, String.valueOf(id));
+            goods.setViewCount(viewCount == null ? 0 : viewCount.intValue());
+        } catch (Exception e) {
+            // 计数失败不影响详情本身返回
+            log.error("浏览量计数失败, id={}", id, e);
+        }
+    }
+
     @Override
     public void add(Goods goods) {
         Integer userId = ThreadLocalUtil.getUserId();
@@ -57,30 +70,23 @@ public class GoodsServiceImpl implements GoodsService {
         goodsMapper.add(goods);
     }
 
-    /**
-     * 商品列表（买家视角）：不按 create_user 过滤，买家能看到所有人的商品。
-     */
     @Override
     public PageBean<Goods> get(Integer pageNum, Integer pageSize, Integer categoryId, Integer status, String keyword) {
-        PageBean<Goods> pageBean = new PageBean<>();
-        PageHelper.startPage(pageNum, pageSize);
+        int p = (pageNum == null || pageNum < 1) ? 1 : pageNum;
+        int s = (pageSize == null || pageSize < 1) ? 10 : Math.min(pageSize, 50);
+        PageHelper.startPage(p, s);
         List<Goods> goodsList = goodsMapper.get(categoryId, status, keyword);
 
+        PageBean<Goods> pageBean = new PageBean<>();
         PageInfo<Goods> pageInfo = new PageInfo<>(goodsList);
         pageBean.setTotal((int) pageInfo.getTotal());
         pageBean.setItems(pageInfo.getList());
         return pageBean;
     }
 
-    /**
-     * 商品详情 + 浏览量自增。
-     * 浏览量单独一个方法，是因为原来把两条 SQL 塞进一个 @Select 里，
-     * 那叫多语句，JDBC 默认不允许（要额外开 allowMultiQueries）。
-     */
     @Override
     public Goods detail(Long id) {
-        String key = GOODS_DETAIL_KEY_PREFIX + id;
-        Goods goods = null;
+        String key = RedisKeys.GOODS_DETAIL + id;
 
         String json = stringRedisTemplate.opsForValue().get(key);
         if (json != null) {
@@ -89,122 +95,126 @@ public class GoodsServiceImpl implements GoodsService {
             }
             try {
                 Goods cached = objectMapper.readValue(json, Goods.class);
-                Long viewCount = stringRedisTemplate.opsForValue().increment(VIEW_COUNT_KEY_PREFIX + id);
-                cached.setViewCount(viewCount == null ? 0 : viewCount.intValue());
+                incrView(id, cached);
                 return cached;
-//                return objectMapper.readValue(json, Goods.class);
             } catch (JsonProcessingException e) {
                 log.error("缓存反序列化失败,key:{}", key, e);
             }
         }
 
-        //缓存未命中，开始强锁防击穿（大量查询一起在mysql执行）
-        String lockKey = "lock:goods:detail:" + id;
+        // 防击穿：抢不到锁时短重试 + 复查缓存，而不是立刻把用户打回「系统繁忙」
+        String lockKey = RedisKeys.LOCK_GOODS_DETAIL + id;
         String lockValue = UUID.randomUUID().toString();
-        //如果 Redis 里没有这个 Key，我就设置成功并返回 true；如果这个 Key 已经存在了，我就什么都不做返回 false。
-        //为什么不用“先 get 判断，再 set”？ 因为那样不是原子操作！高并发下，10000个线程可能同时 get 到 null，
-        // 然后都去 set 成功，锁就形同虚设。setIfAbsent 在 Redis 底层是单线程执行的，绝对安全。
-        Boolean isLock = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, 3, TimeUnit.SECONDS);
-        //没抢到锁，说明别人正在查数据库，直接失败
+        Boolean isLock = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            isLock = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, 3, TimeUnit.SECONDS);
+            if (Boolean.TRUE.equals(isLock)) {
+                break;
+            }
+            String ready = stringRedisTemplate.opsForValue().get(key);
+            if (ready != null) {
+                if (ready.isBlank()) {
+                    throw new BusinessException("商品不存在或者已下架");
+                }
+                try {
+                    Goods cached = objectMapper.readValue(ready, Goods.class);
+                    incrView(id, cached);
+                    return cached;
+                } catch (JsonProcessingException ignored) {
+                    // 缓存内容异常，继续等锁重建
+                }
+            }
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         if (!Boolean.TRUE.equals(isLock)) {
-
-            log.warn("当前商品{}正处于缓存重建中，请稍后再来", id);
+            log.warn("商品{}详情缓存重建中，重试后仍未拿到锁", id);
             throw new BusinessException("系统繁忙，请稍后重试");
         }
-        //抢到锁的人，去查mysql
+
         try {
-            // 双重检查：防止你在抢锁的时候，别人已经把缓存建好了
+            // 双重检查：抢锁期间别人可能已经把缓存建好
             String doubleCheckJson = stringRedisTemplate.opsForValue().get(key);
             if (doubleCheckJson != null && !doubleCheckJson.isBlank()) {
                 Goods cached = objectMapper.readValue(doubleCheckJson, Goods.class);
-                // 👇 补上这行，拿最新 Redis 计数覆盖
-                Long viewCount = stringRedisTemplate.opsForValue().increment(VIEW_COUNT_KEY_PREFIX + id);
-                cached.setViewCount(viewCount == null ? 0 : viewCount.intValue());
+                incrView(id, cached);
                 return cached;
             }
 
-            // 查数据库
-            goods = goodsMapper.detail(id);
+            Goods goods = goodsMapper.detail(id);
             if (goods == null) {
-                // 防穿透：缓存空值 60 秒
+                // 防穿透：空值缓存 60 秒
                 stringRedisTemplate.opsForValue().set(key, "", 60, TimeUnit.SECONDS);
                 throw new BusinessException("商品不存在或已下架");
             }
-
-            // ⚠️ 核心细节：先自增浏览量，再写缓存！否则缓存里的是旧数据
-//            goodsMapper.incrViewCount(id);
-//            goods.setViewCount(goods.getViewCount() + 1);
-
-            Long viewCount = stringRedisTemplate.opsForValue().increment(VIEW_COUNT_KEY_PREFIX + id);
-            goods.setViewCount(viewCount == null ? 0 : viewCount.intValue());
-
-            // 写入缓存（10分钟）
+            incrView(id, goods);
             long ttl = 10 + ThreadLocalRandom.current().nextInt(5);
-            String goodsJson = objectMapper.writeValueAsString(goods);
-            stringRedisTemplate.opsForValue().set(key, goodsJson, ttl, TimeUnit.MINUTES);
-
+            stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(goods), ttl, TimeUnit.MINUTES);
+            return goods;
         } catch (Exception e) {
-            log.error("查数据库或写缓存异常", e);
-            // 如果是自己抛的 BusinessException，要原样抛出去
+            log.error("查数据库或写缓存异常, id={}", id, e);
             if (e instanceof BusinessException) {
                 throw (BusinessException) e;
             }
             throw new BusinessException("系统异常，请稍后再试");
         } finally {
-            // ================= 4. 无论成败，必须释放锁 =================
-            stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(lockKey), lockValue);
-//            stringRedisTemplate.delete(lockKey);
+            try {
+                stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(lockKey), lockValue);
+            } catch (Exception e) {
+                // 解锁失败不能覆盖正常返回（锁本身 3 秒后自动过期）
+                log.error("释放商品详情锁失败, key={}", lockKey, e);
+            }
         }
-
-        return goods;
     }
 
-    /**
-     * 编辑商品：SQL 里带了 create_user 条件，只能改自己发布的。
-     */
     @Override
     public void update(Goods goods) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        goodsMapper.update(goods, userId);
-        String key = GOODS_DETAIL_KEY_PREFIX + goods.getId().toString();
-        stringRedisTemplate.delete(key);
+        int rows = goodsMapper.update(goods, ThreadLocalUtil.getUserId());
+        if (rows == 0) {
+            throw new BusinessException("商品不存在或无权修改");
+        }
+        evictDetailCache(goods.getId());
     }
 
-    /**
-     * 上架 / 下架。
-     * status 只允许 1（在售）或 3（下架）—— 2（已售出）是系统状态，不该手工设。
-     */
     @Override
     public void status(Long id, Integer status) {
         if (status == null || (status != 1 && status != 3)) {
             throw new BusinessException("商品状态只能是 1(上架) 或 3(下架)");
         }
-        Integer userId = ThreadLocalUtil.getUserId();
-        goodsMapper.status(userId, id, status);
-        String key = GOODS_DETAIL_KEY_PREFIX + id.toString();
-        stringRedisTemplate.delete(key);
-
+        int rows = goodsMapper.status(ThreadLocalUtil.getUserId(), id, status);
+        if (rows == 0) {
+            throw new BusinessException("商品不存在或无权修改");
+        }
+        evictDetailCache(id);
     }
 
     @Override
     public void delete(Long id) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        goodsMapper.delete(id, userId);
-        String key = GOODS_DETAIL_KEY_PREFIX + id.toString();
-        stringRedisTemplate.delete(key);
-        stringRedisTemplate.delete(VIEW_COUNT_KEY_PREFIX + id);
+        int rows = goodsMapper.delete(id, ThreadLocalUtil.getUserId());
+        if (rows == 0) {
+            throw new BusinessException("商品不存在或无权删除");
+        }
+        try {
+            stringRedisTemplate.delete(RedisKeys.GOODS_DETAIL + id);
+            stringRedisTemplate.delete(RedisKeys.GOODS_VIEW + id);
+            stringRedisTemplate.opsForSet().remove(RedisKeys.GOODS_VIEW_DIRTY, String.valueOf(id));
+        } catch (Exception e) {
+            log.error("删除商品缓存失败, id={}", id, e);
+        }
     }
 
-    /**
-     * 我发布的商品（卖家视角，含已售出/已下架）。
-     */
     @Override
     public PageBean<Goods> mine(Integer pageNum, Integer pageSize) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        PageBean<Goods> pageBean = new PageBean<>();
-        PageHelper.startPage(pageNum, pageSize);
-        List<Goods> list = goodsMapper.mine(userId);
+        int p = (pageNum == null || pageNum < 1) ? 1 : pageNum;
+        int s = (pageSize == null || pageSize < 1) ? 10 : Math.min(pageSize, 50);
+        PageHelper.startPage(p, s);
+        List<Goods> list = goodsMapper.mine(ThreadLocalUtil.getUserId());
 
+        PageBean<Goods> pageBean = new PageBean<>();
         PageInfo<Goods> pageInfo = new PageInfo<>(list);
         pageBean.setTotal((int) pageInfo.getTotal());
         pageBean.setItems(pageInfo.getList());

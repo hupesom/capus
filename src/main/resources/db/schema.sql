@@ -1,7 +1,7 @@
 -- ============================================================
 -- 校园二手交易平台 数据库建表脚本
 -- 用法：mysql -uroot -p < schema.sql
--- 生成时间：2026-10-27
+-- 生成时间：2026-10-27（2026-11-12 修订：订单补索引、类目初始化改为幂等）
 -- ============================================================
 
 CREATE DATABASE IF NOT EXISTS `trade` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
@@ -65,7 +65,10 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_order_no` (`order_no`)
+  UNIQUE KEY `uk_order_no` (`order_no`),
+  KEY `idx_buyer` (`buyer_id`),
+  KEY `idx_seller` (`seller_id`),
+  KEY `idx_goods` (`goods_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- ---------- 收藏表 ----------
@@ -88,13 +91,18 @@ CREATE TABLE IF NOT EXISTS `address` (
   `is_default` tinyint NOT NULL DEFAULT '0',
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  KEY `idx_user` (`user_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- ---------- 初始化类目（全局可见，create_user=1 表示平台预置）----------
-INSERT INTO category (category_name, category_alias, create_user) VALUES
-  ('教材教辅','jc',1),
-  ('电子设备','dz',1),
-  ('服饰鞋包','fs',1),
-  ('生活用品','sh',1),
-  ('运动户外','yd',1);
+-- ---------- 初始化类目（幂等：重复执行脚本不会插入重复类目）----------
+INSERT INTO category (category_name, category_alias, create_user)
+SELECT '教材教辅', 'jc', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM category WHERE category_alias = 'jc');
+INSERT INTO category (category_name, category_alias, create_user)
+SELECT '电子设备', 'dz', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM category WHERE category_alias = 'dz');
+INSERT INTO category (category_name, category_alias, create_user)
+SELECT '服饰鞋包', 'fs', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM category WHERE category_alias = 'fs');
+INSERT INTO category (category_name, category_alias, create_user)
+SELECT '生活用品', 'sh', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM category WHERE category_alias = 'sh');
+INSERT INTO category (category_name, category_alias, create_user)
+SELECT '运动户外', 'yd', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM category WHERE category_alias = 'yd');

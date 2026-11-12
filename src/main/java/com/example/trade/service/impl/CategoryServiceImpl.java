@@ -1,6 +1,7 @@
 package com.example.trade.service.impl;
 
 import com.example.trade.entity.Category;
+import com.example.trade.except.BusinessException;
 import com.example.trade.mapper.CategoryMapper;
 import com.example.trade.service.CategoryService;
 import com.example.trade.utils.ThreadLocalUtil;
@@ -21,15 +22,9 @@ public class CategoryServiceImpl implements CategoryService {
 
     @Override
     public void add(String categoryName, String categoryAlias) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        categoryMapper.add(categoryName, categoryAlias, userId);
+        categoryMapper.add(categoryName, categoryAlias, ThreadLocalUtil.getUserId());
     }
 
-    /**
-     * 所有类目，人人可见。
-     * 修：原来 where create_user=#{id} 只能看到自己建的类目，
-     * 买家要按类目筛选商品，必须能看到全部类目。
-     */
     @Override
     public List<Category> list() {
         return categoryMapper.list();
@@ -40,17 +35,19 @@ public class CategoryServiceImpl implements CategoryService {
         return categoryMapper.detail(id);
     }
 
-    /** 只能改自己建的类目（SQL 里带 create_user 条件） */
     @Override
     public void update(Category category) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        categoryMapper.update(category, userId);
+        int rows = categoryMapper.update(category, ThreadLocalUtil.getUserId());
+        if (rows == 0) {
+            throw new BusinessException("类目不存在或无权修改");
+        }
     }
 
-    /** 只能删自己建的类目 */
     @Override
     public void delete(Long id) {
-        Integer userId = ThreadLocalUtil.getUserId();
-        categoryMapper.delete(id, userId);
+        int rows = categoryMapper.delete(id, ThreadLocalUtil.getUserId());
+        if (rows == 0) {
+            throw new BusinessException("类目不存在或无权删除");
+        }
     }
 }

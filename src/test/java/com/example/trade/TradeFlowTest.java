@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -51,6 +52,9 @@ class TradeFlowTest {
 
     @Autowired
     private OrdersMapper ordersMapper;
+
+    @Autowired
+    private StringRedisTemplate stringRedisTemplate;
 
     /** 模拟当前登录用户 */
     private void loginAs(int userId) {
@@ -124,7 +128,9 @@ class TradeFlowTest {
         update.setDescription("hack");
         update.setPrice(new java.math.BigDecimal("1.00"));
         update.setCategoryId(1L);
-        goodsService.update(update);
+        // 越权不再静默「成功」，应该明确报错
+        BusinessException e = assertThrows(BusinessException.class, () -> goodsService.update(update));
+        assertTrue(e.getMessage().contains("无权"));
 
         // 查库确认标题没变
         Goods after = goodsMapper.detail(goodsId);
@@ -233,11 +239,31 @@ class TradeFlowTest {
         goodsService.add(goods);
         Long goodsId = goodsMapper.mine(1).get(0).getId();
 
-        int before = goodsMapper.detail(goodsId).getViewCount();
+        // 浏览量的事实来源是 Redis 计数器（goods:view:{id}）。
+        // 为什么断言 Redis 而不是 MySQL 的 view_count：
+        //   浏览量的实时值只存在 Redis —— MySQL 那个列是给列表页/卖家页查的副本，
+        //   由定时任务批量刷回，不实时更新。所以实时断言只能查 Redis。
+        // ⚠️ Redis 不参与 Spring 事务回滚，所以这里要自己清理 key。
+        String viewKey = "goods:view:" + goodsId;
+        stringRedisTemplate.delete(viewKey);
+        stringRedisTemplate.opsForSet().remove("goods:view:dirty", String.valueOf(goodsId));
+
+        long before = readViewCount(viewKey);
         goodsService.detail(goodsId);
         goodsService.detail(goodsId);
-        int after = goodsMapper.detail(goodsId).getViewCount();
+        long after = readViewCount(viewKey);
+
         assertEquals(before + 2, after, "每次详情浏览量应 +1");
+
+        // 清理：Redis key 不会随事务回滚，测完必须删掉，否则残留
+        stringRedisTemplate.delete(viewKey);
+        stringRedisTemplate.opsForSet().remove("goods:view:dirty", String.valueOf(goodsId));
+    }
+
+    /** 读 Redis 里的浏览量计数，不存在按 0 算 */
+    private long readViewCount(String viewKey) {
+        String v = stringRedisTemplate.opsForValue().get(viewKey);
+        return v == null ? 0L : Long.parseLong(v);
     }
 
     @Test
@@ -253,7 +279,7 @@ class TradeFlowTest {
 
         // 买家 2 尝试下架
         loginAs(2);
-        goodsService.status(goodsId, 3);
+        assertThrows(BusinessException.class, () -> goodsService.status(goodsId, 3));
         assertEquals(1, goodsMapper.detail(goodsId).getStatus(), "别人不能改我的商品状态");
 
         // 卖家自己下架

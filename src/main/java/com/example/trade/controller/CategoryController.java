@@ -3,6 +3,10 @@ package com.example.trade.controller;
 import com.example.trade.entity.Category;
 import com.example.trade.entity.Result;
 import com.example.trade.service.CategoryService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
@@ -22,34 +26,30 @@ public class CategoryController {
     private CategoryService categoryService;
 
     @PostMapping
-    public Result add(String categoryName, String categoryAlias) {
+    public Result add(@NotBlank(message = "类目名称不能为空") @Size(max = 50) String categoryName,
+                      @NotBlank(message = "类目别名不能为空") @Size(max = 50) String categoryAlias) {
         categoryService.add(categoryName, categoryAlias);
         return Result.success();
     }
 
-    /** 所有类目，人人可见（买家要按类目筛选商品） */
     @GetMapping
     public Result<List<Category>> list() {
-        List<Category> categories = categoryService.list();
-        return Result.success(categories);
+        return Result.success(categoryService.list());
     }
 
     @GetMapping("detail")
-    public Result<Category> detail(Long id) {
-        Category category = categoryService.detail(id);
-        return Result.success(category);
+    public Result<Category> detail(@NotNull(message = "类目id不能为空") Long id) {
+        return Result.success(categoryService.detail(id));
     }
 
-    /** 只能改自己建的类目 */
     @PutMapping
-    public Result update(@RequestBody Category category) {
+    public Result update(@Valid @RequestBody Category category) {
         categoryService.update(category);
         return Result.success();
     }
 
-    /** 只能删自己建的类目 */
     @DeleteMapping
-    public Result delete(Long id) {
+    public Result delete(@NotNull(message = "类目id不能为空") Long id) {
         categoryService.delete(id);
         return Result.success();
     }
