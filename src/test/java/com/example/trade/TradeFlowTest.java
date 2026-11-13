@@ -18,6 +18,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -286,5 +287,27 @@ class TradeFlowTest {
         loginAs(1);
         goodsService.status(goodsId, 3);
         assertEquals(3, goodsMapper.detail(goodsId).getStatus(), "卖家应该能下架");
+    }
+    @Test
+    @DisplayName("已售出的商品不能直接商家")
+    void soldGoodsCannotBeRelisted(){
+        Goods goods = new Goods();
+        goods.setTitle("已售出的商品不能直接商家");
+        goods.setDescription("test");
+        goods.setPrice(new BigDecimal("10.00"));
+        goods.setCategoryId(1L);
+        goodsService.add(goods);
+
+        Long id = goodsMapper.mine(1).get(0).getId();
+        loginAs(2);
+        Orders orders = new Orders();
+        orders.setGoodsId(id);
+        ordersService.add(orders);
+
+        loginAs(1);
+        assertThrows(BusinessException.class,()->{
+            goodsService.status(id,1);
+        });
+        assertEquals(2,goodsMapper.detail(id).getStatus());
     }
 }

@@ -50,7 +50,9 @@ public class GoodsServiceImpl implements GoodsService {
         }
     }
 
-    /** 浏览量只累加 Redis，并把商品标记为「待刷回」，由 ViewCountSyncTask 写 MySQL */
+    /**
+     * 浏览量只累加 Redis，并把商品标记为「待刷回」，由 ViewCountSyncTask 写 MySQL
+     */
     private void incrView(Long id, Goods goods) {
         try {
             Long viewCount = stringRedisTemplate.opsForValue().increment(RedisKeys.GOODS_VIEW + id);
@@ -86,28 +88,48 @@ public class GoodsServiceImpl implements GoodsService {
 
     @Override
     public Goods detail(Long id) {
-        String key = RedisKeys.GOODS_DETAIL + id;
+        try {
+            return detailWithCache(id);
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("商品详情缓存链路异常，降级查数据库，id={}", id, e);
+            return loadDetailFromDb(id);
+        }
+    }
 
+    private Goods loadDetailFromDb(Long id) {
+        Goods good = goodsMapper.detail(id);
+        if (good == null) {
+            throw new BusinessException("商品不存在活着已下架");
+        }
+        incrView(id,good);
+        return good;
+    }
+
+    private Goods detailWithCache(Long id) throws JsonProcessingException {
+        String key = RedisKeys.GOODS_DETAIL + id;
         String json = stringRedisTemplate.opsForValue().get(key);
         if (json != null) {
             if (json.isBlank()) {
                 throw new BusinessException("商品不存在或者已下架");
             }
             try {
-                Goods cached = objectMapper.readValue(json, Goods.class);
-                incrView(id, cached);
-                return cached;
+
+                Goods cache = objectMapper.readValue(json, Goods.class);
+                incrView(id, cache);
+                return cache;
             } catch (JsonProcessingException e) {
-                log.error("缓存反序列化失败,key:{}", key, e);
+                log.error("缓存反序列化失败，key={}", key, e);
             }
         }
 
-        // 防击穿：抢不到锁时短重试 + 复查缓存，而不是立刻把用户打回「系统繁忙」
         String lockKey = RedisKeys.LOCK_GOODS_DETAIL + id;
         String lockValue = UUID.randomUUID().toString();
         Boolean isLock = null;
         for (int attempt = 0; attempt < 3; attempt++) {
-            isLock = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, 3, TimeUnit.SECONDS);
+            isLock = stringRedisTemplate.opsForValue()
+                    .setIfAbsent(lockKey, lockValue, 3, TimeUnit.SECONDS);
             if (Boolean.TRUE.equals(isLock)) {
                 break;
             }
@@ -120,53 +142,69 @@ public class GoodsServiceImpl implements GoodsService {
                     Goods cached = objectMapper.readValue(ready, Goods.class);
                     incrView(id, cached);
                     return cached;
+
                 } catch (JsonProcessingException ignored) {
-                    // 缓存内容异常，继续等锁重建
+
                 }
             }
             try {
                 Thread.sleep(50);
-            } catch (InterruptedException ie) {
+            } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
         }
+        //一直没等到 自己去查库
         if (!Boolean.TRUE.equals(isLock)) {
-            log.warn("商品{}详情缓存重建中，重试后仍未拿到锁", id);
-            throw new BusinessException("系统繁忙，请稍后重试");
+            log.warn("商品{}详情缓存重建中，降级查数据库", id);
+            return loadDetailFromDb(id);
         }
 
+        //查库
         try {
-            // 双重检查：抢锁期间别人可能已经把缓存建好
+            //先看看现在缓存里有没有
             String doubleCheckJson = stringRedisTemplate.opsForValue().get(key);
             if (doubleCheckJson != null && !doubleCheckJson.isBlank()) {
-                Goods cached = objectMapper.readValue(doubleCheckJson, Goods.class);
-                incrView(id, cached);
-                return cached;
+                try {
+
+                    Goods cached = objectMapper.readValue(doubleCheckJson, Goods.class);
+                    incrView(id, cached);
+                    return cached;
+                }catch (JsonProcessingException e){
+
+                }
             }
 
+            //缓存没有，开始查库
             Goods goods = goodsMapper.detail(id);
             if (goods == null) {
-                // 防穿透：空值缓存 60 秒
-                stringRedisTemplate.opsForValue().set(key, "", 60, TimeUnit.SECONDS);
-                throw new BusinessException("商品不存在或已下架");
+                //防穿透
+                stringRedisTemplate.opsForValue().set(
+                        key, "", 60, TimeUnit.SECONDS
+                );
+                throw new BusinessException("商品不存在或者已下架");
             }
+
             incrView(id, goods);
+
+            //写缓存防止雪崩
             long ttl = 10 + ThreadLocalRandom.current().nextInt(5);
-            stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(goods), ttl, TimeUnit.MINUTES);
-            return goods;
-        } catch (Exception e) {
-            log.error("查数据库或写缓存异常, id={}", id, e);
-            if (e instanceof BusinessException) {
-                throw (BusinessException) e;
+            try {
+                String goodsJson = objectMapper.writeValueAsString(goods);
+                stringRedisTemplate.opsForValue()
+                        .set(key, goodsJson, ttl, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                log.warn("写商品详情缓存失败,id={}", id, e);
             }
-            throw new BusinessException("系统异常，请稍后再试");
+            return goods;
         } finally {
             try {
-                stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(lockKey), lockValue);
+                stringRedisTemplate.execute(UNLOCK_SCRIPT,
+                        Collections.singletonList(lockKey),
+                        lockValue);
             } catch (Exception e) {
-                // 解锁失败不能覆盖正常返回（锁本身 3 秒后自动过期）
-                log.error("释放商品详情锁失败, key={}", lockKey, e);
+                log.error("释放商品详情缓存失败，key={}", lockKey,
+                        e);
             }
         }
     }

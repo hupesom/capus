@@ -1,5 +1,7 @@
 package com.example.trade.entity;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 
@@ -24,6 +26,8 @@ public class Address {
     private String address;
 
     /** 0 否 / 1 是，对应数据库 tinyint */
+    @Min(value = 0,message = "默认地址只能是0或者1")
+    @Max(value = 1,message = "默认地址只能是0或者1")
     private Integer isDefault;
 
     private LocalDateTime createTime;

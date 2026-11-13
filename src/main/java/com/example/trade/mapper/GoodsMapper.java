@@ -32,7 +32,7 @@ public interface GoodsMapper {
     /** SQL 在 GoodsMapper.xml，带 create_user 归属条件 */
     int update(@Param("goods") Goods goods, @Param("userId") Integer userId);
 
-    @Update("update goods set status=#{status},update_time=now() where id = #{id} and create_user=#{createUser}")
+    @Update("update goods set status=#{status},update_time=now() where id = #{id} and create_user=#{createUser} and status in (1,3)")
     int status(@Param("createUser") Integer createUser, @Param("id") Long id, @Param("status") Integer status);
 
     @Delete("delete from goods where id = #{id} and create_user=#{createUser}")

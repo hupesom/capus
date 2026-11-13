@@ -30,6 +30,14 @@ public class AddressServiceImpl implements AddressService {
         if (address.getIsDefault() == null) {
             address.setIsDefault(0);
         }
+        if (address.getIsDefault() != null || address.getIsDefault() != 1) {
+            throw new BusinessException("默认地址标记只能是0或者1");
+        }
+        //新增默认地址前，先清理掉当期用户其他默认地址
+        if (address.getIsDefault() == 1) {
+            addressMapper.clearDefault(address.getUserId());
+        }
+
         addressMapper.add(address);
     }
 
