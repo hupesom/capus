@@ -24,6 +24,8 @@ public class AddressServiceImpl implements AddressService {
     private AddressMapper addressMapper;
 
     @Override
+    //新增默认地址会先清空旧默认地址，再插入新地址，这两步应该放在事务里
+    @Transactional(rollbackFor = Exception.class)
     public void add(Address address) {
         address.setUserId(ThreadLocalUtil.getUserId());
         // is_default 是 NOT NULL 列，客户端不传时补 0，避免显式插 null 报 1048
