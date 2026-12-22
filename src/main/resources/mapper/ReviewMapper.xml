@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd" >
+<mapper namespace="com.example.trade.mapper.ReviewMapper">
+
+    <insert id="add" useGeneratedKeys="true" keyProperty="id">
+        insert into review (order_id, goods_id, reviewer_id, reviewee_id, role, rating, content)
+        values (#{orderId}, #{goodsId}, #{reviewerId}, #{revieweeId}, #{role}, #{rating}, #{content})
+    </insert>
+
+    <select id="findByOrderAndReviewer" resultType="com.example.trade.entity.Review">
+        select * from review where order_id = #{orderId} and reviewer_id = #{reviewerId}
+    </select>
+
+    <!-- 昵称优先用 nickname，昵称为空时退回 username，避免列表出现空白作者 -->
+    <sql id="reviewView">
+        select r.id, r.order_id, r.goods_id, r.reviewer_id, r.reviewee_id, r.role,
+               r.rating, r.content, r.create_time,
+               coalesce(nullif(u1.nickname, ''), u1.username) as reviewer_nickname,
+               coalesce(nullif(u2.nickname, ''), u2.username) as reviewee_nickname,
+               g.title as goods_title
+        from review r
+        left join `user` u1 on u1.id = r.reviewer_id
+        left join `user` u2 on u2.id = r.reviewee_id
+        left join goods g on g.id = r.goods_id
+    </sql>
+
+    <select id="listByGoods" resultType="com.example.trade.entity.Review">
+        <include refid="reviewView"/>
+        where r.goods_id = #{goodsId}
+        order by r.create_time desc, r.id desc
+    </select>
+
+    <select id="listByReviewee" resultType="com.example.trade.entity.Review">
+        <include refid="reviewView"/>
+        where r.reviewee_id = #{revieweeId}
+        order by r.create_time desc, r.id desc
+    </select>
+
+    <select id="avgRatingOfReviewee" resultType="java.lang.Double">
+        select avg(rating) from review where reviewee_id = #{revieweeId}
+    </select>
+
+    <select id="countByReviewee" resultType="int">
+        select count(*) from review where reviewee_id = #{revieweeId}
+    </select>
+
+    <select id="findReviewedOrderIds" resultType="java.lang.Long">
+        select order_id from review
+        where reviewer_id = #{reviewerId}
+          and order_id in
+        <foreach collection="orderIds" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </select>
+
+</mapper>
