@@ -24,10 +24,17 @@
                 or description like concat('%', #{keyword}, '%'))
             </if>
         </where>
-        order by create_time desc
+        order by create_time desc, id desc
     </select>
     <select id="selectExistingIds" resultType="java.lang.Long">
         select id from goods
+        where id in
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </select>
+    <select id="selectByIds" resultType="com.example.trade.entity.Goods">
+        select * from goods
         where id in
         <foreach collection="ids" item="id" open="(" separator="," close=")">
             #{id}
@@ -47,6 +54,11 @@
 
       where 带 create_user 条件 → 只能改自己发布的商品（防横向越权）。
 
+      面交点三个字段（pickup_spot / longitude / latitude）的约定：
+        - pickupSpot == null       → 不动这三列（没传面交点）
+        - pickupSpot == ""（空串） → 清空面交点
+        - 其它                     → 服务端按字典换算好经纬度后一起更新
+
       注意字段写法：多参数方法里实体字段必须带参数名前缀（goods.title），
       写 #{title} 会报 "Parameter 'title' not found"。
     -->
@@ -58,6 +70,20 @@
             original_price = #{goods.originalPrice},
             cover_img      = #{goods.coverImg},
             category_id    = #{goods.categoryId},
+            <if test="goods.pickupSpot != null">
+                <choose>
+                    <when test="goods.pickupSpot == ''">
+                        pickup_spot    = null,
+                        longitude      = null,
+                        latitude       = null,
+                    </when>
+                    <otherwise>
+                        pickup_spot    = #{goods.pickupSpot},
+                        longitude      = #{goods.longitude},
+                        latitude       = #{goods.latitude},
+                    </otherwise>
+                </choose>
+            </if>
             update_time    = now()
         where id = #{goods.id}
           and create_user = #{userId}

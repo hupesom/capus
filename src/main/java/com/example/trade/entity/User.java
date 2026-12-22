@@ -28,6 +28,12 @@ public class User {
     @Email
     private String email;
     private String userPic;
+    /** 积分（user.points 列），只由 LevelService 原子累加 */
+    private Integer points;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
+
+    /** 以下两个不是表字段：serivce 按 points 换算后填充，用于 userInfo 直接展示等级 */
+    private Integer level;
+    private String levelName;
 }

@@ -1,10 +1,16 @@
 package com.example.trade.service.impl;
 
+import com.example.trade.entity.GeoHit;
 import com.example.trade.entity.Goods;
+import com.example.trade.entity.NearbyGoods;
 import com.example.trade.entity.PageBean;
+import com.example.trade.entity.PickupSpot;
 import com.example.trade.except.BusinessException;
 import com.example.trade.mapper.GoodsMapper;
+import com.example.trade.service.GeoService;
 import com.example.trade.service.GoodsService;
+import com.example.trade.service.LevelService;
+import com.example.trade.service.PickupSpotService;
 import com.example.trade.utils.RedisKeys;
 import com.example.trade.utils.ThreadLocalUtil;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -17,8 +23,11 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +46,12 @@ public class GoodsServiceImpl implements GoodsService {
     private StringRedisTemplate stringRedisTemplate;
     @Autowired
     private ObjectMapper objectMapper;
+    @Autowired
+    private LevelService levelService;
+    @Autowired
+    private GeoService geoService;
+    @Autowired
+    private PickupSpotService pickupSpotService;
 
     private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
             "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1])" +
@@ -62,14 +77,59 @@ public class GoodsServiceImpl implements GoodsService {
             // 计数失败不影响详情本身返回
             log.error("浏览量计数失败, id={}", id, e);
         }
+        // UV：用 HyperLogLog 按 userId 去重，和上面的 PV 计数在同一处增长。
+        // 游客没有 userId（免登录也能看详情），不参与 UV，口径就是「登录用户去重数」。
+        try {
+            Map<String, Object> user = ThreadLocalUtil.get();
+            Object uid = user == null ? null : user.get("id");
+            if (uid != null) {
+                stringRedisTemplate.opsForHyperLogLog()
+                        .add(RedisKeys.GOODS_UV + id, String.valueOf(uid));
+            }
+        } catch (Exception e) {
+            log.error("浏览 UV 记录失败, id={}", id, e);
+        }
+    }
+
+    /**
+     * 面交点名称 → 经纬度。
+     * 约定：pickupSpot == null 表示「不传/不改」，空串表示「清空面交点」，其它按字典换算。
+     */
+    private void applyPickupSpot(Goods goods) {
+        String spotName = goods.getPickupSpot();
+        if (spotName == null) {
+            return;
+        }
+        if (spotName.isBlank()) {
+            goods.setPickupSpot("");
+            goods.setLongitude(null);
+            goods.setLatitude(null);
+            return;
+        }
+        PickupSpot spot = pickupSpotService.requireByName(spotName.trim());
+        goods.setPickupSpot(spot.getName());
+        goods.setLongitude(spot.getLongitude());
+        goods.setLatitude(spot.getLatitude());
     }
 
     @Override
     public void add(Goods goods) {
         Integer userId = ThreadLocalUtil.getUserId();
+        // 等级权益：每日发布上限（等级越高上限越大）
+        levelService.checkPublishQuota(userId);
+        // 面交点：不在字典里直接拒；空串当没填
+        if (goods.getPickupSpot() != null && goods.getPickupSpot().isBlank()) {
+            goods.setPickupSpot(null);
+            goods.setLongitude(null);
+            goods.setLatitude(null);
+        } else {
+            applyPickupSpot(goods);
+        }
         goods.setCreateUser(userId);
         goods.setSellerId(userId);
         goodsMapper.add(goods);
+        // 新发布固定 status=1 在售，有坐标就进 GEO
+        geoService.add(goods);
     }
 
     @Override
@@ -88,13 +148,27 @@ public class GoodsServiceImpl implements GoodsService {
 
     @Override
     public Goods detail(Long id) {
+        Goods goods;
         try {
-            return detailWithCache(id);
+            goods = detailWithCache(id);
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
             log.warn("商品详情缓存链路异常，降级查数据库，id={}", id, e);
-            return loadDetailFromDb(id);
+            goods = loadDetailFromDb(id);
+        }
+        goods.setUvCount(readUv(id));
+        return goods;
+    }
+
+    /** 读 HyperLogLog 估算的去重浏览人数；读失败返回 null 让接口降级但不报错 */
+    private Long readUv(Long id) {
+        try {
+            Long uv = stringRedisTemplate.opsForHyperLogLog().size(RedisKeys.GOODS_UV + id);
+            return uv == null ? 0L : uv;
+        } catch (Exception e) {
+            log.warn("读取商品 UV 失败, id={}", id, e);
+            return null;
         }
     }
 
@@ -210,11 +284,20 @@ public class GoodsServiceImpl implements GoodsService {
 
     @Override
     public void update(Goods goods) {
+        applyPickupSpot(goods);
         int rows = goodsMapper.update(goods, ThreadLocalUtil.getUserId());
         if (rows == 0) {
             throw new BusinessException("商品不存在或无权修改");
         }
         evictDetailCache(goods.getId());
+        // 编辑可能换了面交点：以库里最新状态为准同步 GEO（在售且有坐标才留在 GEO）
+        Goods latest = goodsMapper.detail(goods.getId());
+        if (latest != null && latest.getStatus() != null && latest.getStatus() == 1
+                && latest.getLongitude() != null && latest.getLatitude() != null) {
+            geoService.add(latest);
+        } else {
+            geoService.remove(goods.getId());
+        }
     }
 
     @Override
@@ -227,6 +310,15 @@ public class GoodsServiceImpl implements GoodsService {
             throw new BusinessException("商品不存在或无权修改");
         }
         evictDetailCache(id);
+        // 下架要从 GEO 摘掉（附近查不到）；重新上架且有坐标就写回 GEO
+        if (status == 1) {
+            Goods latest = goodsMapper.detail(id);
+            if (latest != null && latest.getLongitude() != null && latest.getLatitude() != null) {
+                geoService.add(latest);
+            }
+        } else {
+            geoService.remove(id);
+        }
     }
 
     @Override
@@ -235,9 +327,11 @@ public class GoodsServiceImpl implements GoodsService {
         if (rows == 0) {
             throw new BusinessException("商品不存在或无权删除");
         }
+        geoService.remove(id);
         try {
             stringRedisTemplate.delete(RedisKeys.GOODS_DETAIL + id);
             stringRedisTemplate.delete(RedisKeys.GOODS_VIEW + id);
+            stringRedisTemplate.delete(RedisKeys.GOODS_UV + id);
             stringRedisTemplate.opsForSet().remove(RedisKeys.GOODS_VIEW_DIRTY, String.valueOf(id));
         } catch (Exception e) {
             log.error("删除商品缓存失败, id={}", id, e);
@@ -255,6 +349,79 @@ public class GoodsServiceImpl implements GoodsService {
         PageInfo<Goods> pageInfo = new PageInfo<>(list);
         pageBean.setTotal((int) pageInfo.getTotal());
         pageBean.setItems(pageInfo.getList());
+        return pageBean;
+    }
+
+    @Override
+    public PageBean<NearbyGoods> nearby(Double lng, Double lat, Double radiusKm, Integer categoryId,
+                                        String spot, Integer pageNum, Integer pageSize) {
+        double centerLng;
+        double centerLat;
+        if (spot != null && !spot.isBlank()) {
+            PickupSpot ps = pickupSpotService.requireByName(spot.trim());
+            centerLng = ps.getLongitude().doubleValue();
+            centerLat = ps.getLatitude().doubleValue();
+        } else if (lng != null && lat != null) {
+            centerLng = lng;
+            centerLat = lat;
+        } else {
+            throw new BusinessException("请提供经纬度 lng/lat，或面交点名称 spot");
+        }
+        double radius = radiusKm == null ? 2.0 : radiusKm;
+        if (radius <= 0 || radius > 50) {
+            throw new BusinessException("搜索半径需在 0-50 公里之间");
+        }
+        int p = (pageNum == null || pageNum < 1) ? 1 : pageNum;
+        int s = (pageSize == null || pageSize < 1) ? 10 : Math.min(pageSize, 50);
+
+        // GEOSEARCH 返回按距离升序的候选（最多 200 条），后面的过滤在内存做
+        List<GeoHit> hits = geoService.search(centerLng, centerLat, radius, 200);
+        PageBean<NearbyGoods> pageBean = new PageBean<>();
+        if (hits.isEmpty()) {
+            pageBean.setTotal(0);
+            pageBean.setItems(List.of());
+            return pageBean;
+        }
+
+        List<Long> ids = hits.stream().map(GeoHit::id).toList();
+        Map<Long, Goods> map = new HashMap<>();
+        List<Goods> goodsList = goodsMapper.selectByIds(ids);
+        if (goodsList != null) {
+            for (Goods g : goodsList) {
+                map.put(g.getId(), g);
+            }
+        }
+
+        List<NearbyGoods> all = new ArrayList<>();
+        for (GeoHit hit : hits) {
+            Goods g = map.get(hit.id());
+            // GEO 里的 id 可能已被下架/删除：以数据库状态为准，只返回在售
+            if (g == null || g.getStatus() == null || g.getStatus() != 1) {
+                continue;
+            }
+            if (categoryId != null
+                    && (g.getCategoryId() == null || g.getCategoryId().longValue() != categoryId.longValue())) {
+                continue;
+            }
+            NearbyGoods n = new NearbyGoods();
+            n.setId(g.getId());
+            n.setTitle(g.getTitle());
+            n.setPrice(g.getPrice());
+            n.setCoverImg(g.getCoverImg());
+            n.setCategoryId(g.getCategoryId());
+            n.setPickupSpot(g.getPickupSpot());
+            n.setSellerId(g.getSellerId());
+            n.setDistanceKm(hit.distanceKm());
+            all.add(n);
+        }
+
+        pageBean.setTotal(all.size());
+        int from = (p - 1) * s;
+        if (from >= all.size()) {
+            pageBean.setItems(List.of());
+        } else {
+            pageBean.setItems(all.subList(from, Math.min(from + s, all.size())));
+        }
         return pageBean;
     }
 }

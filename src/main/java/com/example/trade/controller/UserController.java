@@ -1,14 +1,23 @@
 package com.example.trade.controller;
 
+import com.example.trade.entity.LevelInfo;
+import com.example.trade.entity.PageBean;
+import com.example.trade.entity.PointLog;
 import com.example.trade.entity.Result;
+import com.example.trade.entity.SignResult;
+import com.example.trade.entity.SignSummary;
 import com.example.trade.entity.User;
 import com.example.trade.entity.UserProfileDTO;
 import com.example.trade.entity.UserUpdateDTO;
 import com.example.trade.except.BusinessException;
+import com.example.trade.service.LevelService;
+import com.example.trade.service.SignService;
 import com.example.trade.service.UserService;
 import com.example.trade.utils.JWTUtil;
 import com.example.trade.utils.ThreadLocalUtil;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,6 +50,12 @@ public class UserController {
 
     @Autowired
     private UserService userService;
+
+    @Autowired
+    private LevelService levelService;
+
+    @Autowired
+    private SignService signService;
 
     @Autowired
     private JWTUtil jwtUtil;
@@ -124,7 +139,7 @@ public class UserController {
         }
 //        String s = DigestUtils.md5DigestAsHex(oldPwd.getBytes());
 //        if (!s.equals(byUsername.getPassword())) {
-        if (!passwordEncoder.matches(byUsername.getPassword(),oldPwd)) {
+        if (!passwordEncoder.matches(oldPwd, byUsername.getPassword())) {
             throw new BusinessException("原密码错误");
         }
         userService.updatePwd(username, passwordEncoder.encode(rePwd));
@@ -135,5 +150,33 @@ public class UserController {
                 ? token.substring(BEARER_PREFIX.length()) : token;
         stringRedisTemplate.delete(redisKey);
         return Result.success();
+    }
+
+    // 积分等级 / 签到
+
+    /** 当前登录用户的积分等级信息（积分、等级、下一级门槛、今日已发布数） */
+    @GetMapping("level")
+    public Result<LevelInfo> level() {
+        return Result.success(levelService.info(ThreadLocalUtil.getUserId()));
+    }
+
+    /** 每日签到：BitMap 判重 + 发分（基础 +1，连签每满 7 天额外 +5） */
+    @PostMapping("sign")
+    public Result<SignResult> sign() {
+        return Result.success(signService.sign());
+    }
+
+    /** 本月签到统计：已签天数、连续天数、今天是否已签 */
+    @GetMapping("sign/count")
+    public Result<SignSummary> signCount() {
+        return Result.success(signService.summary());
+    }
+
+    /** 积分流水分页（对账用） */
+    @GetMapping("point/log")
+    public Result<PageBean<PointLog>> pointLog(
+            @RequestParam(defaultValue = "1") @Min(1) Integer pageNum,
+            @RequestParam(defaultValue = "10") @Min(1) @Max(50) Integer pageSize) {
+        return Result.success(levelService.logs(ThreadLocalUtil.getUserId(), pageNum, pageSize));
     }
 }

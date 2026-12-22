@@ -2,6 +2,7 @@ package com.example.trade.service.impl;
 
 import com.example.trade.entity.User;
 import com.example.trade.mapper.UserMapper;
+import com.example.trade.service.LevelService;
 import com.example.trade.service.UserService;
 import com.example.trade.utils.ThreadLocalUtil;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +22,8 @@ public class UserServiceImpl implements UserService {
     private BCryptPasswordEncoder bCryptPasswordEncoder;
     @Autowired
     private UserMapper userMapper;
+    @Autowired
+    private LevelService levelService;
 
     @Override
     public User findByUsername(String username) {
@@ -38,7 +41,14 @@ public class UserServiceImpl implements UserService {
     public User userInfo() {
         Map<String,Object> o = ThreadLocalUtil.get();
         Integer id = (Integer) o.get("id");
-        return userMapper.userInfo(id);
+        User user = userMapper.userInfo(id);
+        // 等级不存列，按积分实时换算后填给前端当徽章展示
+        if (user != null) {
+            int level = levelService.levelOf(user.getPoints());
+            user.setLevel(level);
+            user.setLevelName(levelService.levelNameOf(level));
+        }
+        return user;
     }
 
     @Override

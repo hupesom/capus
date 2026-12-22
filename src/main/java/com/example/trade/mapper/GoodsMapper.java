@@ -5,7 +5,6 @@ import org.apache.ibatis.annotations.*;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * @author maofan
@@ -14,9 +13,16 @@ import java.util.Set;
 @Mapper
 public interface GoodsMapper {
 
-    /** status 固定 1、view_count 固定 0，seller_id / create_user 由服务端赋值 */
-    @Insert("insert into goods(title,description,price,original_price,cover_img,category_id,seller_id,status,view_count,create_user) " +
-            "values (#{title},#{description},#{price},#{originalPrice},#{coverImg},#{categoryId},#{sellerId},1,0,#{createUser})")
+    /**
+     * status 固定 1、view_count 固定 0，seller_id / create_user 由服务端赋值。
+     * useGeneratedKeys 回填自增 id：发布后要拿 id 去写 Redis GEO。
+     * 面交点坐标由服务端按 pickup_spot 字典换算好后写入，可空。
+     */
+    @Insert("insert into goods(title,description,price,original_price,cover_img,pickup_spot,longitude,latitude," +
+            "category_id,seller_id,status,view_count,create_user) " +
+            "values (#{title},#{description},#{price},#{originalPrice},#{coverImg},#{pickupSpot},#{longitude},#{latitude}," +
+            "#{categoryId},#{sellerId},1,0,#{createUser})")
+    @Options(useGeneratedKeys = true, keyProperty = "id")
     void add(Goods goods);
 
     /** 列表 SQL 在 GoodsMapper.xml，可选条件下推到 SQL，不捞全表 */
@@ -64,4 +70,17 @@ public interface GoodsMapper {
      * @return
      */
     List<Long> selectExistingIds(@Param("ids")List<Long> ids);
+
+    // ---------- 新增功能用到的方法 ----------
+
+    /** 按 id 批量查商品（附近闲置：GEOSEARCH 拿到 id 后回表拼数据） */
+    List<Goods> selectByIds(@Param("ids") List<Long> ids);
+
+    /** 有坐标的全部商品，启动时用来把 Redis GEO 补齐（Redis 重启后 GEO 会丢） */
+    @Select("select id, longitude, latitude, status from goods where longitude is not null and latitude is not null")
+    List<Goods> listGeoGoods();
+
+    /** 某用户今天（自然日）已发布商品数，用于等级权益「每日发布上限」 */
+    @Select("select count(*) from goods where create_user = #{userId} and create_time >= curdate()")
+    int countTodayPublished(@Param("userId") Integer userId);
 }

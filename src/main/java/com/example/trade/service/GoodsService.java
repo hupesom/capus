@@ -1,6 +1,7 @@
 package com.example.trade.service;
 
 import com.example.trade.entity.Goods;
+import com.example.trade.entity.NearbyGoods;
 import com.example.trade.entity.PageBean;
 
 /**
@@ -38,4 +39,15 @@ public interface GoodsService {
     void delete(Long id);
 
     PageBean<Goods> mine(Integer pageNum, Integer pageSize);
+
+    /**
+     * 附近闲置：Redis GEO 按距离找候选，回表过滤在售 + 类目，按距离升序返回。
+     * @param lng      中心点经度（spot 为空时必填）
+     * @param lat      中心点纬度（spot 为空时必填）
+     * @param radiusKm 半径（公里），默认 2
+     * @param categoryId 类目筛选，可为 null
+     * @param spot     面交点名称（传了就按该点坐标查，可代替 lng/lat）
+     */
+    PageBean<NearbyGoods> nearby(Double lng, Double lat, Double radiusKm, Integer categoryId,
+                                 String spot, Integer pageNum, Integer pageSize);
 }

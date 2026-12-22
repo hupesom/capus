@@ -2,7 +2,7 @@
 
 > 项目：校园二手交易平台后端
 > Base URL：`http://localhost:8080`
-> 文档版本：2026-11-14
+> 文档版本：2026-12-22（v2：积分等级 / 签到 / UV / 互评 / GEO 附近）
 
 ---
 
@@ -1421,3 +1421,77 @@ POST /user/login
 - 修改登录要求：更新“是否需要登录”
 
 不要只改 Controller 不改文档。
+
+---
+
+# v2 新增接口（2026-12-22：积分等级 / 签到 / UV / 互评 / GEO 附近）
+
+> 数据库变更见 `src/main/resources/db/migration-v2.sql`，示例数据见 `src/main/resources/db/seed-data.sql`。
+
+## 14. 积分与等级（需登录）
+
+`user` 表新增 `points`（积分，默认 0），等级不落库，由积分实时换算（`LevelService`）：Lv1 新芽（0-99）、Lv2 活跃（100-299）、Lv3 校园达人（300-799）、Lv4 校园大使（800+）。`GET /user/userInfo` 返回里新增 `points`、`level`、`levelName`。
+
+### 14.1 查询我的等级信息
+
+- `GET /user/level`（需登录）
+- 返回示例：
+
+```json
+{"code":0,"message":"操作成功","data":{"userId":19,"points":177,"level":2,"levelName":"Lv2 活跃","nextLevelPoints":300,"dailyPublishLimit":10,"todayPublished":0}}
+```
+
+### 14.2 积分流水分页
+
+- `GET /user/point/log?pageNum=1&pageSize=10`（需登录）
+- 返回 `PointLog` 分页：`id`、`userId`、`delta`（正加负减）、`reason`（sign / review / trade 等）、`refId`、`createTime`。
+
+### 14.3 每日发布上限（等级权益之一）
+
+- `POST /goods` 时服务端按等级检查当天已发布数量：Lv1 每天 3 件、Lv2 10 件、Lv3 20 件、Lv4 不限。
+- 超限返回 `code=400`，message 形如「今日发布已达上限：Lv1 新芽 每天最多发布 3 件，明天再来或提升等级」。
+
+## 15. 每日签到（需登录，Redis BitMap）
+
+- 签到 key：`sign:{userId}:{yyyyMM}`，位偏移 = 当月第几天-1。
+- `POST /user/sign`：首次签到 +1 分；重复签到返回 `400 今天已经签到过了`；连签每满 7 天额外 +5 分。
+  - 返回：`{"signedToday":true,"pointsGained":1,"streak":1,"monthSignDays":1}`
+- `GET /user/sign/count`：返回 `{"month":"2026-12","monthSignDays":1,"streak":1,"signedToday":true}`
+
+## 16. 商品浏览 UV（HyperLogLog）
+
+- `GET /goods/detail?id=1001`：登录用户访问时向 `goods:uv:<id>` 执行 `PFADD`（按 userId 去重，游客不计入）。
+- 返回的 `Goods` 新增非表字段 `uvCount`（`PFCOUNT` 估算值，Long）。
+
+## 17. 买卖互评（提交需登录，查询公开）
+
+`review` 表：`id`、`order_id`、`goods_id`、`reviewer_id`、`reviewee_id`、`role`（1=买家评卖家，2=卖家评买家）、`rating`（1-5）、`content`、`create_time`。
+
+### 17.1 提交评价
+
+- `POST /review`（需登录），body：`{"orderId":5,"rating":5,"content":"交易顺利"}`
+- 服务端按订单推导角色与被评人：订单的 buyer 提交 → 评 seller（role=1）；订单的 seller 提交 → 评 buyer（role=2）。
+- 订单不存在/非本人/非已完成订单 → `400 无权评价该订单`；同一订单同一角色重复评价 → `400`。
+- 提交成功后按评分给被评人加积分并写 `point_log`。
+
+### 17.2 某商品收到的评价
+
+- `GET /review/goods?id=1006&pageNum=1&pageSize=10`（公开）
+
+### 17.3 某用户收到的评价汇总
+
+- `GET /review/user?id=21&pageNum=1&pageSize=10`（公开）
+- 返回：`{"userId":21,"count":2,"avgRating":4.0,"page":{...}}`
+
+## 18. 校园面交点字典与附近闲置（公开）
+
+- 新表 `pickup_spot`：`id`、`name`（唯一）、`longitude`、`latitude`、`create_time`。
+- `GET /spot`：返回全部面交点（发布商品时选点用）。
+- `goods` 新增 `pickup_spot`（名称）、`longitude`、`latitude`；发布/编辑商品只传 `pickupSpot` 名称，服务端从字典换算经纬度并覆盖客户端传值，同时写入 Redis GEO `geo:goods`。
+- `GET /goods/nearby`：参数三选一组合：
+  - `spot=图书馆南门`（按面交点名称取中心点），或
+  - `lng=110.004&lat=27.568`（直接传中心点）
+  - 其余可选：`radiusKm`（默认 2，范围 0-50）、`categoryId`、`pageNum`、`pageSize`
+- 返回 `PageBean<NearbyGoods>`，按距离升序，只含在售商品；`NearbyGoods` 字段：`id`、`title`、`price`、`coverImg`、`categoryId`、`pickupSpot`、`sellerId`、`distanceKm`（公里，两位小数）。
+- 实现注意：本机 Redis 为 5.0.14，不支持 `GEOSEARCH`（6.2+）；`GeoServiceImpl.search` 先试 GEOSEARCH，失败自动回退 `GEORADIUS`。距离取 `getDistance().getValue()`，不要用 `getNormalizedValue()`（会除以地球半径 6378.137）。
+- 服务启动时 `GeoWarmupRunner` 将数据库中在售商品坐标补写进 `geo:goods`，并清掉非在售商品成员。

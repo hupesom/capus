@@ -23,4 +23,7 @@ public class Orders {
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 
+    /** 非表字段：当前登录用户是否已评价过这笔订单（/orders/mine 填充） */
+    private Boolean reviewed;
+
 }

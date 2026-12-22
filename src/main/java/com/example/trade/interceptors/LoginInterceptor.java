@@ -7,7 +7,6 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.stereotype.Component;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
@@ -19,6 +18,10 @@ import java.util.Set;
 /**
  * 登录校验拦截器：校验 Redis 里的有效 token → 解析身份 → 放 ThreadLocal。
  * 免登录规则按「HTTP 方法 + 路径」判断，写操作一律要登录。
+ *
+ * 免登录的 GET 接口也会「顺手认一下人」：带了有效 token 就放进 ThreadLocal，
+ * 没带或 token 失效也照样放行。这样商品详情能按登录用户记浏览 UV，
+ * 游客访问又不被拦。
  */
 @Component
 public class LoginInterceptor implements HandlerInterceptor {
@@ -27,7 +30,8 @@ public class LoginInterceptor implements HandlerInterceptor {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private static final Set<String> PUBLIC_GET_PATHS = Set.of(
-            "/goods", "/goods/detail", "/category"
+            "/goods", "/goods/detail", "/goods/nearby", "/category",
+            "/review/goods", "/review/user", "/spot"
     );
 
     private static final Set<String> PUBLIC_ALL_PATHS = Set.of(
@@ -47,6 +51,8 @@ public class LoginInterceptor implements HandlerInterceptor {
             return true;
         }
         if (isPublic(request)) {
+            // 公开接口：能认出登录用户就认（UV 用），认不出也放行
+            trySetUser(request);
             return true;
         }
 
@@ -55,22 +61,31 @@ public class LoginInterceptor implements HandlerInterceptor {
             writeUnauthorized(response, "请先登录");
             return false;
         }
+        if (!trySetUser(request)) {
+            writeUnauthorized(response, "登录已失效，请重新登录");
+            return false;
+        }
+        return true;
+    }
+
+    /** 尝试从 Authorization 解析当前用户并放进 ThreadLocal；无效/没带返回 false，不写响应 */
+    private boolean trySetUser(HttpServletRequest request) {
+        String token = request.getHeader(AUTHORIZATION_HEADER);
+        if (token == null || token.isBlank()) {
+            return false;
+        }
         if (token.startsWith(BEARER_PREFIX)) {
             token = token.substring(BEARER_PREFIX.length());
         }
-
         try {
-            ValueOperations<String, String> operations = stringRedisTemplate.opsForValue();
-            String redisToken = operations.get(token);
+            String redisToken = stringRedisTemplate.opsForValue().get(token);
             if (redisToken == null) {
-                writeUnauthorized(response, "登录已失效，请重新登录");
                 return false;
             }
             Map<String, Object> map = jwtUtil.parseToken(redisToken);
             ThreadLocalUtil.set(map);
             return true;
         } catch (Exception e) {
-            writeUnauthorized(response, "登录已失效，请重新登录");
             return false;
         }
     }

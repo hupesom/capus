@@ -1,6 +1,7 @@
 package com.example.trade.controller;
 
 import com.example.trade.entity.Goods;
+import com.example.trade.entity.NearbyGoods;
 import com.example.trade.entity.PageBean;
 import com.example.trade.entity.Result;
 import com.example.trade.service.GoodsService;
@@ -71,5 +72,22 @@ public class GoodsController {
             @RequestParam(defaultValue = "1") @Min(1) Integer pageNum,
             @RequestParam(defaultValue = "10") @Min(1) @Max(50) Integer pageSize) {
         return Result.success(goodsService.mine(pageNum, pageSize));
+    }
+
+    /**
+     * 附近闲置：按距离升序返回在售商品。
+     * 中心点两种传法：lng + lat（经纬度），或 spot（面交点名称，后端按字典取坐标）。
+     * 例如：/goods/nearby?spot=图书馆南门&radiusKm=1
+     */
+    @GetMapping("nearby")
+    public Result<PageBean<NearbyGoods>> nearby(
+            @RequestParam(required = false) Double lng,
+            @RequestParam(required = false) Double lat,
+            @RequestParam(defaultValue = "2") Double radiusKm,
+            @RequestParam(required = false) Integer categoryId,
+            @RequestParam(required = false) String spot,
+            @RequestParam(defaultValue = "1") @Min(1) Integer pageNum,
+            @RequestParam(defaultValue = "10") @Min(1) @Max(50) Integer pageSize) {
+        return Result.success(goodsService.nearby(lng, lat, radiusKm, categoryId, spot, pageNum, pageSize));
     }
 }

@@ -36,4 +36,17 @@ public interface UserMapper {
     /** 修：原来用 #{newPwd}，但方法参数名是 lastPwd，绑定不上 */
     @Update("update user set password=#{lastPwd} where username=#{username}")
     void updatePwd(@Param("username") String username, @Param("lastPwd") String lastPwd);
+
+    // ---------- 积分底座 ----------
+
+    /**
+     * 加锁读当前积分（select ... for update）。
+     * 必须在事务里调用：锁住这一行直到提交，同用户的并发加分/扣分会排队，
+     * 不会出现「读到旧值再写回」把别的积分盖掉。
+     */
+    @Select("select points from user where id = #{userId} for update")
+    Integer selectPointsForUpdate(@Param("userId") Integer userId);
+
+    @Update("update user set points = #{points} where id = #{userId}")
+    int updatePoints(@Param("userId") Integer userId, @Param("points") Integer points);
 }

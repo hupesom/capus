@@ -41,6 +41,15 @@ public class Goods {
     /** 商品主图（OSS 地址） */
     private String coverImg;
 
+    /** 面交点名称（pickup_spot 表的 name）。发布/编辑时传名称，服务端换算成经纬度 */
+    private String pickupSpot;
+
+    /** 面交点经度：服务端按面交点字典填充，客户端传了也会被覆盖 */
+    private BigDecimal longitude;
+
+    /** 面交点纬度：服务端按面交点字典填充，客户端传了也会被覆盖 */
+    private BigDecimal latitude;
+
     /** 类目 id，必填 */
     @NotNull(message = "请选择商品类目")
     private Long categoryId;
@@ -61,4 +70,7 @@ public class Goods {
     private LocalDateTime createTime;
 
     private LocalDateTime updateTime;
+
+    /** 非表字段：浏览 UV（HyperLogLog 估算值），只在 detail 接口填充 */
+    private Long uvCount;
 }
