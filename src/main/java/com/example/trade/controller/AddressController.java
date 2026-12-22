@@ -22,7 +22,7 @@ public class AddressController {
     @Autowired
     private AddressService addressService;
 
-    @PatchMapping("default")
+    @PatchMapping("default")//局部更新 只提交要修改的字段
     public Result default1(@NotNull(message = "地址id不能为空") Long id) {
         addressService.default1(id);
         return Result.success();
@@ -44,7 +44,7 @@ public class AddressController {
         return Result.success(addressService.detail(id));
     }
 
-    @PutMapping("update")
+    @PutMapping("update")//全量更新 客户端提交完整对象，覆盖原资源
     public Result update(@Valid @RequestBody Address address) {
         addressService.update(address);
         return Result.success();

@@ -107,7 +107,7 @@ public class GoodsServiceImpl implements GoodsService {
         return good;
     }
 
-    private Goods detailWithCache(Long id) throws JsonProcessingException {
+    private Goods detailWithCache(Long id) {
         String key = RedisKeys.GOODS_DETAIL + id;
         String json = stringRedisTemplate.opsForValue().get(key);
         if (json != null) {
@@ -115,7 +115,6 @@ public class GoodsServiceImpl implements GoodsService {
                 throw new BusinessException("商品不存在或者已下架");
             }
             try {
-
                 Goods cache = objectMapper.readValue(json, Goods.class);
                 incrView(id, cache);
                 return cache;

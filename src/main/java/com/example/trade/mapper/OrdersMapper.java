@@ -31,4 +31,6 @@ public interface OrdersMapper {
     @Update("update orders set status=#{status},update_time=now() " +
             "where id=#{id} and status=1 and (buyer_id=#{userId} or seller_id=#{userId})")
     int confirm(@Param("status") Integer status, @Param("id") Long id, @Param("userId") Integer userId);
+    @Select("select count(*) from  orders where goods_id =#{goodsId}")
+    int countByGoodsId(@Param("goodsId") Long goodsId);
 }

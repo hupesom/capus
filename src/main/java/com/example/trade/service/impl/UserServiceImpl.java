@@ -5,6 +5,7 @@ import com.example.trade.mapper.UserMapper;
 import com.example.trade.service.UserService;
 import com.example.trade.utils.ThreadLocalUtil;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
 
@@ -17,6 +18,8 @@ import java.util.Map;
 @Service
 public class UserServiceImpl implements UserService {
     @Autowired
+    private BCryptPasswordEncoder bCryptPasswordEncoder;
+    @Autowired
     private UserMapper userMapper;
 
     @Override
@@ -25,9 +28,10 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
-    public void register(String username, String password) {
-        String s = DigestUtils.md5DigestAsHex(password.getBytes());
-        userMapper.register(username,s);
+    public void register(String username, String s) {
+//        String s = DigestUtils.md5DigestAsHex(password.getBytes());
+        String password = bCryptPasswordEncoder.encode(s);
+        userMapper.register(username,password);
     }
 
     @Override

@@ -4,6 +4,8 @@ import com.example.trade.entity.Goods;
 import org.apache.ibatis.annotations.*;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * @author maofan
@@ -38,7 +40,7 @@ public interface GoodsMapper {
     @Delete("delete from goods where id = #{id} and create_user=#{createUser}")
     int delete(@Param("id") Long id, @Param("createUser") Integer createUser);
 
-    @Select("select * from goods where create_user = #{createUser} order by create_time desc")
+    @Select("select * from goods where create_user = #{createUser} order by create_time desc,id desc")
     List<Goods> mine(@Param("createUser") Integer createUser);
 
     /** 乐观锁：status=1 才改得动，返回 0 表示已被别人买走 */
@@ -48,4 +50,18 @@ public interface GoodsMapper {
     /** 取消订单时把商品放回在售，否则商品永久卡在「已售出」 */
     @Update("update goods set status=1,update_time=now() where id=#{goodsId} and status=2")
     int restoreOnSale(@Param("goodsId") Long goodsId);
+
+    /**
+     * 用一条 UPDATE 语句，同时给多个商品加上各自不同的浏览量增量。
+     * @param deltas
+     * @return
+     */
+    int batchAddViewCount(@Param("deltas")Map<Long,Long> deltas);
+
+    /**
+     * rows少于批大小时间，补差这一批里哪些商品还在（为删key+摘脏和正常finalize分流）
+     * @param ids
+     * @return
+     */
+    List<Long> selectExistingIds(@Param("ids")List<Long> ids);
 }

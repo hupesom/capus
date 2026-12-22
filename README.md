@@ -13,8 +13,9 @@ Spring Boot 4 + MyBatis + MySQL + Redis + JWT + 阿里云 OSS + 阿里云百炼�
 | 用户 | 注册、登录、获取当前用户、改昵称/邮箱、换头像、改密码 | `/user/register`、`/user/login`、`/user/updatePwd` |
 | 商品 | 发布、列表（分页/类目筛选/关键词搜索）、详情、改价、上下架、删除、我发布的 | `/goods`、`/goods/detail`、`/goods/status` |
 | 类目 | 用户自建类目（仅创建人可改） | `/category`、`/category/detail` |
-| 收藏 | 收藏/取消收藏（原子 SQL）、我的收藏 | `/favorites`、`/favorites/mine` |
+| 收藏 | 收藏/取消收藏（原子 SQL）、我的收藏 | `/favorite`、`/favorite/mine` |
 | 订单 | 下单（服务端取价、防超卖）、我的订单、确认收货 | `/orders`、`/orders/confirm` |
+| 秒杀 | 卖家给在售商品发起秒杀（Redis 库存置 1，30 分钟），买家抢购由 Lua 原子扣库存并防重复参与 | POST /secKill/prepare、POST /secKill/{goodsId} |
 | 收货地址 | 增删改查、设为默认地址 | `/address`、`/address/list` |
 | AI 识别 | 上传商品图 → 大模型看图 → 自动生成标题/描述/建议价/类目/成色 | `/ai/goods/analyze` |
 | 文件上传 | 图片上传阿里云 OSS，返回公网地址 | `/upload` |
@@ -29,7 +30,7 @@ Spring Boot 4 + MyBatis + MySQL + Redis + JWT + 阿里云 OSS + 阿里云百炼�
 ### 2. 下单防篡改 + 防超卖
 
 - **防篡改**：下单时价格从 `goods` 表重新查，不信客户端传的 `price`。否则 1 分钱就能买走别人 150 块的东西。
-- **防超卖**：扣减库存的 SQL 带 `where stock = #{stock}` 条件，更新行数为 0 就说明已被抢光，直接回滚事务。
+- **防超卖**： update goods set status=2 where id=? and status=1（GoodsMapper.markSold），更新 0 行就抛 BusinessException 让事务回滚。这是二手商品，库存本来就是 1，靠 status 从 1 变 2 来表示“被买走”。
 
 ### 3. 改密码强制下线
 
@@ -69,10 +70,10 @@ src/main/java/com/example/trade/
 │   └── impl/       # 业务实现，核心逻辑在这层
 ├── mapper/         # MyBatis Mapper 接口
 ├── entity/         # 实体类
-├── config/         # 配置类
+├── conf/         # 配置类
 ├── except/         # 业务异常 + 全局异常处理器
 ├── interceptors/   # 登录拦截器
-└── utils/          # 工具类（JWT / MD5 / ThreadLocal）
+└── utils/          # 工具类（JWTUtil、ThreadLocalUtil、RedisKeys）
 ```
 
 分层原则：**Controller 薄、Service 厚、Mapper 最薄。**
@@ -93,7 +94,7 @@ src/main/java/com/example/trade/
 mysql -uroot -p < src/main/resources/db/schema.sql
 ```
 
-脚本会创建 `trade` 数据库和全部 5 张表。
+脚本会创建 `trade` 数据库和全部 6 张表（user、category、goods、orders、favorites、address）。
 
 ### 2. 配置环境变量
 

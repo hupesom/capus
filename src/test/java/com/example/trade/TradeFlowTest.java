@@ -15,28 +15,34 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.core.RedisAccessor;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * 业务逻辑集成测试（跑在真实 MySQL 上）。
- *
+ * <p>
  * 为什么用测试而不是 curl：
- *   - 不需要在 HTTP 层带 token，测试里直接构造 ThreadLocal 身份
- *   - 断言写死在代码里，每次改完代码跑一遍就知道有没有回归
- *   - 这是你简历项目里能加分的东西：真实测试类，不是手动点接口
- *
+ * - 不需要在 HTTP 层带 token，测试里直接构造 ThreadLocal 身份
+ * - 断言写死在代码里，每次改完代码跑一遍就知道有没有回归
+ * - 这是你简历项目里能加分的东西：真实测试类，不是手动点接口
+ * <p>
  * ⚠️ 前置条件：application.yml 里的 Redis 必须能连上（本机 127.0.0.1:6379），
- *    否则 Spring 上下文起不来。
+ * 否则 Spring 上下文起不来。
  */
 @SpringBootTest
-@Transactional
+//@Transactional
 class TradeFlowTest {
 
     @Autowired
@@ -57,7 +63,9 @@ class TradeFlowTest {
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
 
-    /** 模拟当前登录用户 */
+    /**
+     * 模拟当前登录用户
+     */
     private void loginAs(int userId) {
         Map<String, Object> map = new HashMap<>();
         map.put("id", userId);
@@ -214,19 +222,64 @@ class TradeFlowTest {
         goodsService.add(goods);
         Long goodsId = goodsMapper.mine(1).get(0).getId();
 
-        loginAs(2);
-        Orders o1 = new Orders();
-        o1.setGoodsId(goodsId);
-        ordersService.add(o1);
 
-        // 状态应变成 2 已售出
-        assertEquals(2, goodsMapper.detail(goodsId).getStatus(), "商品状态应变为已售出");
+        int buyers = 20;
+        CountDownLatch ready = new CountDownLatch(buyers);
+        CountDownLatch go = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(buyers);
+        AtomicInteger fail = new AtomicInteger();
+        AtomicInteger success = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(buyers);
 
-        // 再买一次应失败
-        loginAs(3);
-        Orders o2 = new Orders();
-        o2.setGoodsId(goodsId);
-        assertThrows(BusinessException.class, () -> ordersService.add(o2), "已售出的商品不能再次下单");
+        for (int i = 0; i < buyers; i++) {
+
+            int buyerId = 1001 + i;
+
+            pool.submit(() -> {
+                ready.countDown();
+                try {
+                    go.await();
+                    loginAs(buyerId);
+                    Orders orders = new Orders();
+                    orders.setGoodsId(goodsId);
+                    ordersService.add(orders);
+                    success.incrementAndGet();
+
+                } catch (BusinessException e) {
+                    fail.incrementAndGet();
+                } catch (Exception e) {
+                    fail.incrementAndGet();
+                    e.printStackTrace();
+                } finally {
+                    ThreadLocalUtil.remove();//忘记了
+                    done.countDown();
+                }
+
+            });
+
+        }
+        try {
+            ready.await();
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+        go.countDown();
+        try {
+            done.await(60, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+        pool.shutdown();//关闭线程池
+
+        assertEquals(20, success.get() + fail.get(), "请求总数不对，有线程没跑完");
+        assertEquals(1, success.get(), "只能有一个买家下单成功");
+        assertEquals(19, fail.get(), "其他19个买家交易失败");
+
+        int orderCount = ordersMapper.countByGoodsId(goodsId);
+        assertEquals(1, orderCount, "数据库中只能有一笔该商品的订单");
+        assertEquals(2, goodsMapper.detail(goodsId).getStatus().intValue(), "商品最终应该是售出状态");
+
+
     }
 
     @Test
@@ -261,7 +314,9 @@ class TradeFlowTest {
         stringRedisTemplate.opsForSet().remove("goods:view:dirty", String.valueOf(goodsId));
     }
 
-    /** 读 Redis 里的浏览量计数，不存在按 0 算 */
+    /**
+     * 读 Redis 里的浏览量计数，不存在按 0 算
+     */
     private long readViewCount(String viewKey) {
         String v = stringRedisTemplate.opsForValue().get(viewKey);
         return v == null ? 0L : Long.parseLong(v);
@@ -288,9 +343,10 @@ class TradeFlowTest {
         goodsService.status(goodsId, 3);
         assertEquals(3, goodsMapper.detail(goodsId).getStatus(), "卖家应该能下架");
     }
+
     @Test
     @DisplayName("已售出的商品不能直接商家")
-    void soldGoodsCannotBeRelisted(){
+    void soldGoodsCannotBeRelisted() {
         Goods goods = new Goods();
         goods.setTitle("已售出的商品不能直接商家");
         goods.setDescription("test");
@@ -305,9 +361,9 @@ class TradeFlowTest {
         ordersService.add(orders);
 
         loginAs(1);
-        assertThrows(BusinessException.class,()->{
-            goodsService.status(id,1);
+        assertThrows(BusinessException.class, () -> {
+            goodsService.status(id, 1);
         });
-        assertEquals(2,goodsMapper.detail(id).getStatus());
+        assertEquals(2, goodsMapper.detail(id).getStatus());
     }
 }

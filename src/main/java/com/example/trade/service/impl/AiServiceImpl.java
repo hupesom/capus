@@ -76,11 +76,13 @@ public class AiServiceImpl implements AiService {
     }
 
     @Override
+    //// 上传拿到 URL，再走下面那个方法
     public AiSuggestion analyze(MultipartFile file) {
         return analyze(ossService.uploadFile(file));
     }
 
     @Override
+    // 直接给 URL（Controller 第 39 行用）
     public AiSuggestion analyze(String imageUrl) {
         if (apiKey == null || apiKey.isBlank()) {
             throw new BusinessException("AI 识别未配置 API Key，请手动填写商品信息");

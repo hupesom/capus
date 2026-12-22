@@ -6,6 +6,15 @@ import com.example.trade.entity.PageBean;
 /**
  * @author maofan
  * @create 2026-10-26 10:18
+ * 如果你愿意，我可以拿你项目里 GoodsServiceImpl.get()
+ * 的真实 SQL，帮你改成延迟关联或游标分页版本。
+ *
+ * ① 延迟关联（覆盖索引 + 回表关联）：
+ * select * from goods g join (select id from goods where ... limit 1000000,10) t on g.id = t.id
+ * 先在索引上查到 id 再回表。
+ * ② 游标分页（推荐）：
+ * where id > 上一页最后的id order by id limit 10，
+ * 翻页性能稳定，但只能顺序翻，不能跳页。
  */
 public interface GoodsService {
 

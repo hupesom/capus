@@ -14,6 +14,7 @@ import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.util.DigestUtils;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
@@ -32,6 +33,8 @@ import java.util.concurrent.TimeUnit;
 public class UserController {
 
     private static final String BEARER_PREFIX = "Bearer ";
+    @Autowired
+    private BCryptPasswordEncoder passwordEncoder;
 
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
@@ -65,8 +68,9 @@ public class UserController {
         if (byUsername == null) {
             throw new BusinessException("用户名或密码错误");
         }
-        String s = DigestUtils.md5DigestAsHex(password.getBytes());
-        if (!byUsername.getPassword().equals(s)) {
+//        String s = DigestUtils.md5DigestAsHex(password.getBytes());
+//        if (!byUsername.getPassword().equals(s)) {
+        if (!passwordEncoder.matches(password,byUsername.getPassword())) {
             throw new BusinessException("用户名或密码错误");
         }
         Map<String, Object> map = new HashMap<>();
@@ -118,11 +122,12 @@ public class UserController {
         if (byUsername == null) {
             throw new BusinessException("用户不存在");
         }
-        String s = DigestUtils.md5DigestAsHex(oldPwd.getBytes());
-        if (!s.equals(byUsername.getPassword())) {
+//        String s = DigestUtils.md5DigestAsHex(oldPwd.getBytes());
+//        if (!s.equals(byUsername.getPassword())) {
+        if (!passwordEncoder.matches(byUsername.getPassword(),oldPwd)) {
             throw new BusinessException("原密码错误");
         }
-        userService.updatePwd(username, DigestUtils.md5DigestAsHex(rePwd.getBytes()));
+        userService.updatePwd(username, passwordEncoder.encode(rePwd));
 
         // Redis 里存的是去掉 Bearer 前缀的裸 token，删之前必须同样处理，
         // 否则前端按标准带 "Bearer xxx" 时删错 key，旧 token 还能用满 1 小时。

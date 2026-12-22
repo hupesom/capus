@@ -21,10 +21,17 @@
             </if>
             <if test="keyword != null and keyword != ''">
                 and (title like concat('%', #{keyword}, '%')
-                     or description like concat('%', #{keyword}, '%'))
+                or description like concat('%', #{keyword}, '%'))
             </if>
         </where>
         order by create_time desc
+    </select>
+    <select id="selectExistingIds" resultType="java.lang.Long">
+        select id from goods
+        where id in
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
     </select>
 
     <!--
@@ -45,15 +52,26 @@
     -->
     <update id="update">
         update goods
-        set title = #{goods.title},
-            description = #{goods.description},
-            price = #{goods.price},
+        set title          = #{goods.title},
+            description    = #{goods.description},
+            price          = #{goods.price},
             original_price = #{goods.originalPrice},
-            cover_img = #{goods.coverImg},
-            category_id = #{goods.categoryId},
-            update_time = now()
+            cover_img      = #{goods.coverImg},
+            category_id    = #{goods.categoryId},
+            update_time    = now()
         where id = #{goods.id}
           and create_user = #{userId}
+    </update>
+    <update id="batchAddViewCount">
+        UPDATE goods
+        SET view_count = view_count +
+        <foreach collection="deltas" item="d" index="id" open="case" close="end" separator=" ">
+            WHEN id = #{id} THEN #{d}
+        </foreach>
+        WHERE id IN
+        <foreach collection="deltas" item="d" index="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
     </update>
 
 </mapper>

@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 秒杀：Lua 原子扣库存 + 防重复参与，成功后复用普通下单链路。
- *
+ * <p>
  * 关键约束：校园二手商品是单件的，库存恒为 1。
  * 下单走 ordersService.add，内部用 goods.status=1 乐观锁把商品置为「已售出」，
  * 所以 Redis 库存必须和这一件商品一致；设成多库存会让后续请求全部下单失败并反复回滚。
@@ -50,6 +50,7 @@ public class SecKillServiceImpl implements SecKillService {
     @Autowired
     private GoodsMapper goodsMapper;
 
+    //商家发起秒杀
     @Override
     public void prepare(Long goodsId) {
         if (goodsId == null) {
@@ -75,6 +76,7 @@ public class SecKillServiceImpl implements SecKillService {
         stringRedisTemplate.delete(RedisKeys.SECKILL_BUYERS + goodsId);
     }
 
+    //用户端秒杀
     @Override
     public String secKill(Long goodsId) {
         if (goodsId == null) {

@@ -38,7 +38,7 @@ public class SecKillStressTest {
         int threads = 50;
         int perThread = 20;
         int total = threads * perThread;
-
+        //清除旧的缓存
         stringRedisTemplate.delete(RedisKeys.SECKILL_STOCK + goodsId);
         stringRedisTemplate.delete(RedisKeys.SECKILL_BUYERS + goodsId);
         // prepare 要校验商品归属，先模拟卖家身份
@@ -52,23 +52,24 @@ public class SecKillStressTest {
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        CountDownLatch ready = new CountDownLatch(threads);
-        CountDownLatch go = new CountDownLatch(1);
-        CountDownLatch done = new CountDownLatch(threads);
+        CountDownLatch ready = new CountDownLatch(threads);//就绪栅栏
+        CountDownLatch go = new CountDownLatch(1);//发车栅栏
+        CountDownLatch done = new CountDownLatch(threads);//结束栅栏
         AtomicInteger success = new AtomicInteger();
         AtomicInteger fail = new AtomicInteger();
         AtomicInteger uidgen = new AtomicInteger(6);
 
         for (int i = 0; i < threads; i++) {
             pool.submit(() -> {
-                ready.countDown();
+                ready.countDown();//子线程先启动执行这行-1/50，同时主线await
                 try {
-                    go.await();
+                    go.await();//子线程等待发车
                     for (int j = 0; j < perThread; j++) {
                         Map<String, Object> login = new HashMap<>();
                         login.put("id", uidgen.getAndIncrement());
                         ThreadLocalUtil.set(login);
                         try {
+                            //子线程抢商品
                             secKillService.secKill(goodsId);
                             success.incrementAndGet();
                         } catch (Exception e) {
@@ -80,15 +81,15 @@ public class SecKillStressTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 } finally {
-                    done.countDown();
+                    done.countDown();//当前子线程跑完，-1/50
                 }
             });
         }
 
-        ready.await();
+        ready.await();//就绪前处于等待状态
         long start = System.currentTimeMillis();
-        go.countDown();
-        done.await(60, TimeUnit.SECONDS);
+        go.countDown();//全部就绪后，所有线程同时放行-1/1
+        done.await(60, TimeUnit.SECONDS);//主线程等待子线程跑完再计算结果
         long cost = System.currentTimeMillis() - start;
         pool.shutdown();
 
