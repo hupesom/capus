@@ -66,13 +66,14 @@ public class GoodsServiceImpl implements GoodsService {
     }
 
     /**
-     * 浏览量只累加 Redis，并把商品标记为「待刷回」，由 ViewCountSyncTask 写 MySQL
+     * 浏览量只累加 Redis，并把商品标记为「待刷回」，由 ViewCountSyncTask 写 MySQL。
+     * 这里不改商品对象上的 viewCount：页面展示值在 detail() 里按「DB 值 + Redis 未落库增量」合成，
+     * 否则刷库把 key 扣回 0 后，展示值会从 1 重新累计。
      */
-    private void incrView(Long id, Goods goods) {
+    private void incrView(Long id) {
         try {
-            Long viewCount = stringRedisTemplate.opsForValue().increment(RedisKeys.GOODS_VIEW + id);
+            stringRedisTemplate.opsForValue().increment(RedisKeys.GOODS_VIEW + id);
             stringRedisTemplate.opsForSet().add(RedisKeys.GOODS_VIEW_DIRTY, String.valueOf(id));
-            goods.setViewCount(viewCount == null ? 0 : viewCount.intValue());
         } catch (Exception e) {
             // 计数失败不影响详情本身返回
             log.error("浏览量计数失败, id={}", id, e);
@@ -158,7 +159,25 @@ public class GoodsServiceImpl implements GoodsService {
             goods = loadDetailFromDb(id);
         }
         goods.setUvCount(readUv(id));
+        goods.setViewCount(readViewCount(id, goods.getViewCount()));
         return goods;
+    }
+
+    /**
+     * 展示用的浏览量 = 详情对象里的 DB 值（可能是缓存里写入时的值）+ Redis 里尚未落库的增量。
+     * 读 Redis 失败就只返回 DB 值，不影响详情本身。
+     */
+    private int readViewCount(Long id, Integer dbViewCount) {
+        int base = dbViewCount == null ? 0 : dbViewCount;
+        try {
+            String delta = stringRedisTemplate.opsForValue().get(RedisKeys.GOODS_VIEW + id);
+            if (delta != null) {
+                base += Integer.parseInt(delta);
+            }
+        } catch (Exception e) {
+            log.warn("读取浏览量增量失败, id={}", id, e);
+        }
+        return base;
     }
 
     /** 读 HyperLogLog 估算的去重浏览人数；读失败返回 null 让接口降级但不报错 */
@@ -177,7 +196,7 @@ public class GoodsServiceImpl implements GoodsService {
         if (good == null) {
             throw new BusinessException("商品不存在活着已下架");
         }
-        incrView(id,good);
+        incrView(id);
         return good;
     }
 
@@ -190,7 +209,7 @@ public class GoodsServiceImpl implements GoodsService {
             }
             try {
                 Goods cache = objectMapper.readValue(json, Goods.class);
-                incrView(id, cache);
+                incrView(id);
                 return cache;
             } catch (JsonProcessingException e) {
                 log.error("缓存反序列化失败，key={}", key, e);
@@ -213,7 +232,7 @@ public class GoodsServiceImpl implements GoodsService {
                 }
                 try {
                     Goods cached = objectMapper.readValue(ready, Goods.class);
-                    incrView(id, cached);
+                    incrView(id);
                     return cached;
 
                 } catch (JsonProcessingException ignored) {
@@ -241,7 +260,7 @@ public class GoodsServiceImpl implements GoodsService {
                 try {
 
                     Goods cached = objectMapper.readValue(doubleCheckJson, Goods.class);
-                    incrView(id, cached);
+                    incrView(id);
                     return cached;
                 }catch (JsonProcessingException e){
 
@@ -258,7 +277,7 @@ public class GoodsServiceImpl implements GoodsService {
                 throw new BusinessException("商品不存在或者已下架");
             }
 
-            incrView(id, goods);
+            incrView(id);
 
             //写缓存防止雪崩
             long ttl = 10 + ThreadLocalRandom.current().nextInt(5);

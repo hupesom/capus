@@ -2,6 +2,7 @@ package com.example.trade.task;
 
 import com.example.trade.mapper.GoodsMapper;
 import com.example.trade.utils.RedisKeys;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -17,9 +18,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 把 Redis 里实时累加的浏览量批量刷回 MySQL。
+ * 第二刀：每批交给有界线程池并行跑，本轮等所有批次结束才返回。
  */
 @Component
 @Slf4j
@@ -31,38 +41,55 @@ public class ViewCountSyncTask {
     private static final int BATCH_SIZE = 200;
 
     /**
+     * 批量回写专用线程池：core 2 / max 4 / 有界队列 100 / 满了直接抛 AbortPolicy
+     * 线程名 view-sync-N，日志和 jstack 里一眼能认出是谁
+     */
+    private final ThreadPoolExecutor syncPool = new ThreadPoolExecutor(
+            2, 4, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(100),
+            new ThreadFactory() {
+                private final AtomicInteger seq = new AtomicInteger(1);
+
+                @Override
+                public Thread newThread(Runnable r) {
+                    return new Thread(r, "view-sync-" + seq.getAndIncrement());
+                }
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+    );
+
+    /**
      * 原子取出当前浏览量，并把 Redis 计数清零。
      */
     private static final DefaultRedisScript<Long> TAKE_SCRIPT =
             new DefaultRedisScript<>(
                     """
-                            local v = tonumber(redis.call('get', KEYS[1]) or '0')
-                            if v <= 0 then
-                                return 0
-                            end
-                            redis.call('decrby', KEYS[1], v)
-                            return v
-                            """,
+                    local v = tonumber(redis.call('get', KEYS[1]) or '0')
+                    if v <= 0 then
+                        return 0
+                    end
+                    redis.call('decrby', KEYS[1], v)
+                    return v
+                    """,
                     Long.class
             );
 
     /**
-     * 刷库结束后决定 dirty 集合是否还保留商品 id。
-     * <p>
+     * 刷库结束后决定 dirty 集合是否还保留商品 id
      * 如果刷库期间又来了新浏览，Redis 计数会大于 0，
      * 此时必须重新 SADD，不能直接 SREM。
      */
     private static final DefaultRedisScript<Long> FINALIZE_SCRIPT =
             new DefaultRedisScript<>(
                     """
-                            local v = tonumber(redis.call('get', KEYS[1]) or '0')
-                            if v > 0 then
-                                redis.call('sadd', KEYS[2], ARGV[1])
-                            else
-                                redis.call('srem', KEYS[2], ARGV[1])
-                            end
-                            return v
-                            """,
+                    local v = tonumber(redis.call('get', KEYS[1]) or '0')
+                    if v > 0 then
+                        redis.call('sadd', KEYS[2], ARGV[1])
+                    else
+                        redis.call('srem', KEYS[2], ARGV[1])
+                    end
+                    return v
+                    """,
                     Long.class
             );
 
@@ -83,15 +110,41 @@ public class ViewCountSyncTask {
 
         // Set 没有顺序，拷成 List 才能按下标切成一批一批
         List<String> all = new ArrayList<>(ids);
+        List<Future<?>> futures = new ArrayList<>();
+
         for (int from = 0; from < all.size(); from += BATCH_SIZE) {
             int to = Math.min(from + BATCH_SIZE, all.size());
-            syncChunk(all.subList(from, to));
+            // subList 是原 List 的视图，要交给别的线程执行，先拷成独立的一份
+            List<String> chunk = new ArrayList<>(all.subList(from, to));
+            try {
+                futures.add(syncPool.submit(() -> syncChunk(chunk)));
+            } catch (RejectedExecutionException e) {
+                // 被拒时这块还没 TAKE，id 都还在 dirty 里，下一轮再来
+                log.error("浏览量回写被线程池拒绝, chunkSize={}", chunk.size(), e);
+            }
+        }
+
+        // 本轮所有批次都结束才返回：fixedDelay 从返回之后开始算 60 秒，不会上一轮没完下一轮又来
+        for (Future<?> f : futures) {
+            try {
+                f.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.error("等待浏览量回写批次被中断", e);
+                return;
+            } catch (ExecutionException e) {
+                // syncChunk 已兜住 TAKE 与批量 update 的异常；能到这里的多半是 finalize 阶段出错。
+                // 此时库已加过，id 还在 dirty、计数为 0：下一轮 TAKE 拿到 0 → 重新 finalize，不会重复加库。
+                log.error("浏览量回写批次异常", e.getCause());
+            }
         }
     }
 
     /**
      * 处理一批：TAKE 取增量 → 一条批量 update 落库 → 逐条决定 dirty 去留；
      * 任何一步失败都把这一批已经取走的增量加回 Redis，下一轮重试。
+     *
+     * “摘脏”＝对dirty执行SREM即把id从名单里删掉。它跟计数器、跟数据库字段都没关系。
      */
     private void syncChunk(List<String> chunk) {
         // ① TAKE：把这批每个商品当前要刷的增量原子取走，攒进 deltas（key=商品 id，value=增量）
@@ -180,5 +233,21 @@ public class ViewCountSyncTask {
                 Arrays.asList(viewKey, RedisKeys.GOODS_VIEW_DIRTY),
                 id
         );
+    }
+
+    /**
+     * 停机时收池：先 shutdown 不再接新任务，等 30 秒让在跑的批次收尾，超时才强停。
+     */
+    @PreDestroy
+    public void closePool() {
+        syncPool.shutdown();
+        try {
+            if (!syncPool.awaitTermination(30, TimeUnit.SECONDS)) {
+                syncPool.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            syncPool.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 }

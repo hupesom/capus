@@ -1430,7 +1430,7 @@ POST /user/login
 
 ## 14. 积分与等级（需登录）
 
-`user` 表新增 `points`（积分，默认 0），等级不落库，由积分实时换算（`LevelService`）：Lv1 新芽（0-99）、Lv2 活跃（100-299）、Lv3 校园达人（300-799）、Lv4 校园大使（800+）。`GET /user/userInfo` 返回里新增 `points`、`level`、`levelName`。
+`user` 表新增 `points`（积分，默认 0），等级不落库，由积分实时换算（`LevelService`）：Lv1 新芽（0-99）、Lv2 常客（100-299）、Lv3 熟手（300-699）、Lv4 达人（700-1499）、Lv5 校园名人（≥1500）。`GET /user/userInfo` 返回里新增 `points`、`level`、`levelName`。
 
 ### 14.1 查询我的等级信息
 
@@ -1438,7 +1438,7 @@ POST /user/login
 - 返回示例：
 
 ```json
-{"code":0,"message":"操作成功","data":{"userId":19,"points":177,"level":2,"levelName":"Lv2 活跃","nextLevelPoints":300,"dailyPublishLimit":10,"todayPublished":0}}
+{"code":0,"message":"操作成功","data":{"userId":19,"points":177,"level":2,"levelName":"Lv2 常客","nextLevelPoints":300,"dailyPublishLimit":5,"todayPublished":0}}
 ```
 
 ### 14.2 积分流水分页
@@ -1448,7 +1448,7 @@ POST /user/login
 
 ### 14.3 每日发布上限（等级权益之一）
 
-- `POST /goods` 时服务端按等级检查当天已发布数量：Lv1 每天 3 件、Lv2 10 件、Lv3 20 件、Lv4 不限。
+- `POST /goods` 时服务端按等级检查当天已发布数量：Lv1 3 件、Lv2 5 件、Lv3 8 件、Lv4 12 件、Lv5 20 件（`LevelServiceImpl.PUBLISH_LIMITS`）。
 - 超限返回 `code=400`，message 形如「今日发布已达上限：Lv1 新芽 每天最多发布 3 件，明天再来或提升等级」。
 
 ## 15. 每日签到（需登录，Redis BitMap）

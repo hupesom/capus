@@ -18,7 +18,6 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("address")
 public class AddressController {
-
     @Autowired
     private AddressService addressService;
 
