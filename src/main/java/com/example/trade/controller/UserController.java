@@ -85,6 +85,8 @@ public class UserController {
         }
 //        String s = DigestUtils.md5DigestAsHex(password.getBytes());
 //        if (!byUsername.getPassword().equals(s)) {
+        //这是 Spring Security 中 `PasswordEncoder` 的标准设计，核心原理是：**它不会把密文 “解密” 成明文对比，而是从密文中提取盐和算法参数，
+        // 用相同规则对明文重新计算哈希，再对比哈希结果**。
         if (!passwordEncoder.matches(password,byUsername.getPassword())) {
             throw new BusinessException("用户名或密码错误");
         }

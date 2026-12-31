@@ -118,11 +118,14 @@ public class GoodsServiceImpl implements GoodsService {
         Integer userId = ThreadLocalUtil.getUserId();
         // 等级权益：每日发布上限（等级越高上限越大）
         levelService.checkPublishQuota(userId);
+        // 坐标只认面交点字典：先把客户端请求体里可能自带的经纬度清掉，
+        // 防止不传 pickupSpot、自己填 longitude/latitude 就把坐标写进库（绕过字典）。
+        // 清掉之后，只有 pickupSpot 命中字典，applyPickupSpot 才会写入服务端算出的坐标。
+        goods.setLongitude(null);
+        goods.setLatitude(null);
         // 面交点：不在字典里直接拒；空串当没填
         if (goods.getPickupSpot() != null && goods.getPickupSpot().isBlank()) {
             goods.setPickupSpot(null);
-            goods.setLongitude(null);
-            goods.setLatitude(null);
         } else {
             applyPickupSpot(goods);
         }
